@@ -2,28 +2,29 @@
   "name": "impossible-mesh",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "bun@1.4.5",
   "engines": {
-    "node": ">=22.18"
+    "bun": ">=1.4"
   },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-    "coordinator": "pnpm --filter @impossible-mesh/coordinator start",
-    "worker": "pnpm --filter @impossible-mesh/worker start",
-    "dev:coordinator": "pnpm --filter @impossible-mesh/coordinator dev",
-    "dev:worker": "pnpm --filter @impossible-mesh/worker dev",
-    "typecheck": "pnpm --recursive typecheck",
-    "test": "vitest run",
+    "coordinator": "bun run --cwd apps/coordinator start",
+    "worker": "bun run --cwd apps/worker start",
+    "dev:coordinator": "bun run --cwd apps/coordinator dev",
+    "dev:worker": "bun run --cwd apps/worker dev",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test",
     "lint": "biome check",
     "format": "biome check --write",
-    "check": "pnpm lint && pnpm typecheck && pnpm test"
+    "check": "bun run lint && bun run typecheck && bun test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
     "@effect/tsgo": "0.74.4",
-    "@effect/vitest": "4.2.0",
-    "@types/node": "^22.20.7",
-    "effect": "4.2.0",
-    "typescript": "7.0.2",
-    "vitest": "5.1.2"
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
   }
 }

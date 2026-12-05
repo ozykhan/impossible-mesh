@@ -4,12 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node src/main.ts",
-    "dev": "node --watch src/main.ts",
+    "start": "bun src/main.ts",
+    "dev": "bun --watch src/main.ts",
     "typecheck": "effect-tsgo tsc"
   },
   "dependencies": {
-    "@effect/platform-node": "4.2.0",
+    "@effect/platform-bun": "4.2.0",
     "@impossible-mesh/protocol": "workspace:*",
     "effect": "4.2.0"
   }

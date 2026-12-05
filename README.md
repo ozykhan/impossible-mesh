@@ -93,7 +93,7 @@ These are problems seen in existing decentralized inference networks, and in run
 
 ## Repository
 
-The stack is TypeScript with [Effect](https://effect.website) 4, in one pnpm workspace:
+The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https://bun.sh) for everything else: installs, the workspace, the runtime, scripts and tests.
 
 | Path | Package | What it is |
 |---|---|---|
@@ -105,26 +105,28 @@ So far the API has one endpoint, `GET /health`. The worker checks it every 10 se
 
 ### Running it
 
-You need Node.js 22.18 or newer and pnpm (`corepack enable` picks up the pinned version). Node runs the TypeScript sources directly, so there is no build step.
+You need Bun 1.4 or newer, and nothing else. Bun runs the TypeScript sources directly, so there is no build step.
 
 ```sh
-pnpm install
-pnpm coordinator   # listens on port 8787, set PORT to change it
-pnpm worker        # in a second terminal, set COORDINATOR_URL to point it elsewhere
+bun install
+bun run coordinator   # listens on port 8787, set PORT and HOST to change it
+bun run worker        # in a second terminal, set COORDINATOR_URL to point it elsewhere
 ```
 
-`pnpm dev:coordinator` and `pnpm dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
+`bun run dev:coordinator` and `bun run dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
 
 ### Checks
 
 ```sh
-pnpm check       # lint, type check and tests
-pnpm typecheck   # TypeScript 7 with the Effect diagnostics
-pnpm test        # Vitest
-pnpm format      # Biome, fixes formatting and lint in place
+bun run check       # lint, type check and tests
+bun run typecheck   # TypeScript 7 with the Effect diagnostics
+bun test            # Bun's test runner
+bun run format      # Biome, fixes formatting and lint in place
 ```
 
-Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `node_modules/effect/AGENTS.md`.
+`bunfig.toml` makes scripts run their tools under Bun, so Node.js does not need to be installed.
+
+Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `apps/coordinator/node_modules/effect/AGENTS.md` once installed.
 
 ## Open decisions
 

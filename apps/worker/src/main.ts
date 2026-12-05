@@ -1,4 +1,4 @@
-import { NodeRuntime } from "@effect/platform-node"
+import { BunRuntime } from "@effect/platform-bun"
 import { Effect, Layer, Schedule } from "effect"
 import { Coordinator } from "./Coordinator.ts"
 
@@ -18,4 +18,4 @@ const CoordinatorCheck = Layer.effectDiscard(
   })
 )
 
-Layer.launch(CoordinatorCheck.pipe(Layer.provide(Coordinator.layer))).pipe(NodeRuntime.runMain)
+Layer.launch(CoordinatorCheck.pipe(Layer.provide(Coordinator.layer))).pipe(BunRuntime.runMain)
