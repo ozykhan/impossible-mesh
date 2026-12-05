@@ -17,12 +17,9 @@
     "dev:worker": "bun run --cwd apps/worker dev",
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test",
-    "lint": "biome check",
-    "format": "biome check --write",
-    "check": "bun run lint && bun run typecheck && bun test"
+    "verify": "bun fmt --check && bun run typecheck && bun test"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
     "@effect/tsgo": "0.74.4",
     "@types/bun": "1.4.5",
     "typescript": "7.0.2"

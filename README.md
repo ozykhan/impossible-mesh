@@ -118,13 +118,15 @@ bun run worker        # in a second terminal, set COORDINATOR_URL to point it el
 ### Checks
 
 ```sh
-bun run check       # lint, type check and tests
+bun run verify      # format check, type check and tests
+bun fmt             # Bun's formatter, fixes formatting in place
 bun run typecheck   # TypeScript 7 with the Effect diagnostics
 bun test            # Bun's test runner
-bun run format      # Biome, fixes formatting and lint in place
 ```
 
-`bunfig.toml` makes scripts run their tools under Bun, so Node.js does not need to be installed.
+`bunfig.toml` holds the formatter settings and makes scripts run their tools under Bun, so Node.js does not need to be installed.
+
+The type check runs `effect-tsgo tsc` and not the built-in `bun check`, because `bun check` ignores TypeScript plugins and would miss the Effect diagnostics, such as an effect that is never run. Linting will use `bun lint` once it reaches a stable release. It is in canary builds only as of Bun 1.4.5, and the code already passes it.
 
 Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `apps/coordinator/node_modules/effect/AGENTS.md` once installed.
 

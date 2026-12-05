@@ -2,13 +2,9 @@ import { MeshApi } from "@impossible-mesh/protocol"
 import { Effect, Layer } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 
-export const SystemHandlers = HttpApiBuilder.group(
-  MeshApi,
-  "system",
-  Effect.fn(function* (handlers) {
-    return handlers.handleAll({
-      health: () => Effect.succeed({ status: "ok" as const })
-    })
+export const SystemHandlers = HttpApiBuilder.group(MeshApi, "system", (handlers) =>
+  handlers.handleAll({
+    health: () => Effect.succeed({ status: "ok" as const })
   })
 )
 
