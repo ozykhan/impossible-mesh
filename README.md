@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: design only. No code yet.** This document sets out the general shape. The stack and several design choices are still open (see [Open decisions](#open-decisions)).
+**Status: scaffold only.** The repository is a TypeScript monorepo in which a coordinator and a worker start and reach each other (see [Repository](#repository)). Nothing in the design below is built yet, and several design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -91,9 +91,44 @@ These are problems seen in existing decentralized inference networks, and in run
 - Defence against colluding nodes, or nodes that memorise canaries.
 - Privacy of prompts from the node that runs them.
 
+## Repository
+
+The stack is TypeScript with [Effect](https://effect.website) 4, in one pnpm workspace:
+
+| Path | Package | What it is |
+|---|---|---|
+| `apps/coordinator` | `@impossible-mesh/coordinator` | The coordinator. Serves the HTTP API. |
+| `apps/worker` | `@impossible-mesh/worker` | The worker (node). Connects out to the coordinator. |
+| `packages/protocol` | `@impossible-mesh/protocol` | The API contract and schemas both sides share. The coordinator serves it and the worker derives a typed client from it. |
+
+So far the API has one endpoint, `GET /health`. The worker checks it every 10 seconds, as a stand-in for the poll loop.
+
+### Running it
+
+You need Node.js 22.18 or newer and pnpm (`corepack enable` picks up the pinned version). Node runs the TypeScript sources directly, so there is no build step.
+
+```sh
+pnpm install
+pnpm coordinator   # listens on port 8787, set PORT to change it
+pnpm worker        # in a second terminal, set COORDINATOR_URL to point it elsewhere
+```
+
+`pnpm dev:coordinator` and `pnpm dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
+
+### Checks
+
+```sh
+pnpm check       # lint, type check and tests
+pnpm typecheck   # TypeScript 7 with the Effect diagnostics
+pnpm test        # Vitest
+pnpm format      # Biome, fixes formatting and lint in place
+```
+
+Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `node_modules/effect/AGENTS.md`.
+
 ## Open decisions
 
-- **Stack:** TypeScript/Node, Go or Rust for the coordinator and worker. Python is likely needed for the image model either way.
+- **Image runtime:** how the TypeScript worker drives the image model, which likely needs Python.
 - **Transport:** HTTP long-polling or WebSockets between workers and coordinator.
 - **Storage:** SQLite or Postgres for the ledger and queue. Where images are kept.
 - **Search source:** a search API, a free source, or an LLM with a search tool.
