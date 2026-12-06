@@ -2,9 +2,12 @@ import {
   type InvalidSignature,
   type LeaseLost,
   MeshApi,
+  type NodeApiKey,
+  type NodeApiKeyRequest,
   type PollRequest,
   type PollResponse,
-  type ResultRequest
+  type ResultRequest,
+  type ResultResponse
 } from "@impossible-mesh/protocol"
 import { Config, Context, type DateTime, Effect, Layer, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
@@ -25,7 +28,9 @@ export class Coordinator extends Context.Service<
     heartbeat(
       lease: Pick<ResultRequest, "jobId" | "leaseToken">
     ): Effect.Effect<DateTime.Utc, LeaseLost | CoordinatorUnreachable>
-    result(request: ResultRequest): Effect.Effect<void, LeaseLost | InvalidSignature | CoordinatorUnreachable>
+    result(request: ResultRequest): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature | CoordinatorUnreachable>
+    // Ask for an API key to this node's account, to spend what it earned.
+    apiKey(request: NodeApiKeyRequest): Effect.Effect<NodeApiKey, InvalidSignature | CoordinatorUnreachable>
   }
 >()("@impossible-mesh/worker/Coordinator") {
   static readonly layer = Layer.effect(
@@ -48,7 +53,8 @@ export class Coordinator extends Context.Service<
             Effect.map((response) => response.leaseExpiresAt),
             Effect.catchTags(transport)
           ),
-        result: (payload) => client.result({ payload }).pipe(Effect.catchTags(transport))
+        result: (payload) => client.result({ payload }).pipe(Effect.catchTags(transport)),
+        apiKey: (payload) => client.apiKey({ payload }).pipe(Effect.catchTags(transport))
       })
     })
   ).pipe(Layer.provide(FetchHttpClient.layer))

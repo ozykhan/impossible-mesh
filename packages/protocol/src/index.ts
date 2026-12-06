@@ -1,5 +1,7 @@
 export * from "./Accounts.ts"
 export * from "./Api.ts"
+export * from "./Auth.ts"
+export * from "./Credits.ts"
 export * from "./Ids.ts"
 export * from "./Job.ts"
 export * from "./Jobs.ts"

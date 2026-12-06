@@ -1,6 +1,7 @@
 import { Schema } from "effect"
-import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
-import { JobId, LeaseToken, NodeId, SignatureText } from "./Ids.ts"
+import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
+import { Credits } from "./Credits.ts"
+import { AccountId, JobId, LeaseToken, NodeId, SignatureText } from "./Ids.ts"
 import { Capabilities, JobInput, JobOutput } from "./Task.ts"
 
 export class InvalidSignature extends Schema.TaggedError<InvalidSignature>()(
@@ -58,6 +59,29 @@ export const ResultRequest = Schema.Struct({
 })
 export type ResultRequest = typeof ResultRequest.Type
 
+export const ResultResponse = Schema.Struct({
+  // What the job paid into the node's account.
+  earned: Credits
+})
+export type ResultResponse = typeof ResultResponse.Type
+
+// A node asking for an API key to its own account, so it can spend what it
+// earned. Signed like a poll, so only the holder of the node's key can ask.
+export const NodeApiKeyRequest = Schema.Struct({
+  nodeId: NodeId,
+  timestamp: Schema.Int,
+  signature: SignatureText
+})
+export type NodeApiKeyRequest = typeof NodeApiKeyRequest.Type
+
+export const NodeApiKey = Schema.Struct({
+  accountId: AccountId,
+  // Shown once. It replaces any API key issued to this node before.
+  apiKey: Schema.String,
+  balance: Schema.Int
+})
+export type NodeApiKey = typeof NodeApiKey.Type
+
 // Open to anyone: a worker needs no account and no approval, only its own
 // keypair. Workers call the coordinator and are never called back.
 export class WorkersApi extends HttpApiGroup.make("workers")
@@ -74,10 +98,18 @@ export class WorkersApi extends HttpApiGroup.make("workers")
       success: HeartbeatResponse,
       error: LeaseLost
     }),
+    // Hand in the output. The node is paid here, into its own account.
     HttpApiEndpoint.post("result", "/result", {
       payload: ResultRequest,
-      success: HttpApiSchema.NoContent,
+      success: ResultResponse,
       error: [LeaseLost, InvalidSignature]
+    }),
+    // Every node has an account that its earnings go to. This issues an API
+    // key for it, which works like any other account's key.
+    HttpApiEndpoint.post("apiKey", "/api-key", {
+      payload: NodeApiKeyRequest,
+      success: NodeApiKey,
+      error: InvalidSignature
     })
   )
   .prefix("/workers") {}

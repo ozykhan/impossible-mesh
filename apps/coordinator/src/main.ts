@@ -2,15 +2,24 @@ import { BunHttpServer, BunRuntime } from "@effect/platform-bun"
 import { Config, Duration, Layer } from "effect"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { HttpRouter } from "effect/http"
+import { Accounts } from "./Accounts.ts"
 import { ApiRoutes, Sweeper } from "./Http.ts"
 import { JobQueue } from "./JobQueue.ts"
+import { Ledger } from "./Ledger.ts"
+import { LedgerSettingsFromEnv } from "./Settings.ts"
 import { SqlLive } from "./Sql.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
   Layer.provideMerge(SecureRandom.layerWebCrypto)
 )
 
-const QueueLive = JobQueue.layer.pipe(Layer.provide(SqlLive), Layer.provideMerge(CryptoLive))
+// Accounts, the ledger and the job queue, all on the same database.
+const ServicesLive = JobQueue.layer.pipe(
+  Layer.provideMerge(Accounts.layer),
+  Layer.provideMerge(Ledger.layer),
+  Layer.provide(SqlLive),
+  Layer.provideMerge(CryptoLive)
+)
 
 const HttpServerLayer = HttpRouter.serve(ApiRoutes).pipe(
   Layer.provide(
@@ -24,4 +33,6 @@ const HttpServerLayer = HttpRouter.serve(ApiRoutes).pipe(
   )
 )
 
-Layer.launch(Layer.mergeAll(HttpServerLayer, Sweeper).pipe(Layer.provide(QueueLive))).pipe(BunRuntime.runMain)
+Layer.launch(
+  Layer.mergeAll(HttpServerLayer, Sweeper).pipe(Layer.provide(ServicesLive), Layer.provide(LedgerSettingsFromEnv))
+).pipe(BunRuntime.runMain)

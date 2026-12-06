@@ -33,6 +33,9 @@ export const hashOutput = Effect.fnUntraced(function* (
 // one purpose from being replayed for another.
 export const pollMessage = (timestamp: number): Uint8Array => encoder.encode(`impossible-mesh/poll/v1\n${timestamp}`)
 
+export const apiKeyMessage = (timestamp: number): Uint8Array =>
+  encoder.encode(`impossible-mesh/api-key/v1\n${timestamp}`)
+
 export const resultMessage = (jobId: JobId, outputHash: Sha256Hex): Uint8Array =>
   encoder.encode(`impossible-mesh/result/v1\n${jobId}\n${outputHash}`)
 
