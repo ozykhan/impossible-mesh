@@ -1,3 +1,4 @@
+import { deflateSync } from "node:zlib"
 import {
   type Assignment,
   Authorization,
@@ -14,10 +15,11 @@ import { HttpApiMiddleware, HttpApiTest } from "effect/http-api"
 import { SqlClient } from "effect/sql"
 import { AccountsHandlers, AuthorizationLive, JobsHandlers, SystemHandlers, WorkersHandlers } from "../src/Http.ts"
 import { Accounts } from "../src/Accounts.ts"
+import { ImageStore } from "../src/ImageStore.ts"
 import { JobQueue } from "../src/JobQueue.ts"
 import { Ledger } from "../src/Ledger.ts"
 import { migrations } from "../src/Migrations.ts"
-import { LedgerSettings, QueueSettings } from "../src/Settings.ts"
+import { ImageSettings, LedgerSettings, QueueSettings } from "../src/Settings.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
   Layer.provideMerge(SecureRandom.layerWebCrypto)
@@ -35,14 +37,16 @@ const SettingsLive = Layer.succeed(QueueSettings, {
   maxPollWait: Duration.seconds(2),
   pollInterval: Duration.millis(20),
   sweepInterval: Duration.seconds(5),
-  maxClockSkew: Duration.minutes(1)
+  maxClockSkew: Duration.minutes(1),
+  onlineWindow: Duration.minutes(1)
 })
 
-// Round numbers that are easy to check by eye: a job costs 10 credits, of
-// which the network keeps 1. Sign-ups are not rationed unless a test says so.
+// Round numbers that are easy to check by eye: an echo job costs 10 credits,
+// of which the network keeps 1, and an image 50. Sign-ups are not rationed
+// unless a test says so.
 export const ledgerSettings: LedgerSettings = {
   starterCredits: 100,
-  prices: { echo: 10 },
+  prices: { echo: 10, image: 50 },
   feePercent: 10,
   signUpWindow: Duration.hours(24),
   signUpsPerAddress: 10_000,
@@ -55,10 +59,23 @@ const HandlersLive = Layer.mergeAll(SystemHandlers, AccountsHandlers, JobsHandle
   Layer.provideMerge(JobQueue.layer),
   Layer.provideMerge(Accounts.layer),
   Layer.provideMerge(Ledger.layer),
+  // Images are kept in the database, as on a coordinator without a bucket.
+  Layer.provideMerge(ImageStore.database),
   Layer.provideMerge(SqlLive),
   Layer.provideMerge(CryptoLive),
   Layer.provideMerge(SettingsLive),
   Layer.provideMerge(Layer.succeed(LedgerSettings, ledgerSettings)),
+  Layer.provideMerge(
+    Layer.succeed(ImageSettings, {
+      sizes: [
+        { width: 256, height: 256 },
+        { width: 256, height: 512 }
+      ],
+      retention: Duration.hours(24),
+      maxBytes: 1024 * 1024,
+      linkLifetime: Duration.minutes(5)
+    })
+  ),
   Layer.provideMerge(HttpServer.layerServices)
 )
 
@@ -96,7 +113,7 @@ export const signUp = Effect.gen(function* () {
 // Empty the database, keeping the treasury account that a migration made.
 export const reset = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
-  yield* sql`TRUNCATE ledger_entries, signups, jobs, nodes`
+  yield* sql`TRUNCATE ledger_entries, signups, image_blobs, images, jobs, nodes`
   yield* sql`DELETE FROM accounts WHERE kind <> 'treasury'`
 })
 
@@ -137,6 +154,9 @@ export const makeNode = Effect.fnUntraced(function* (capabilities: Capabilities 
     }),
     // Run the echo job the node was assigned and hand in the result.
     finish: Effect.fnUntraced(function* (assignment: Assignment) {
+      if (assignment.input.task !== "echo") {
+        return yield* Effect.die(new Error("finish only runs echo jobs"))
+      }
       const output = { task: "echo", text: assignment.input.text } as const
       return yield* client.workers.result({
         payload: {
@@ -159,3 +179,46 @@ export const makeNode = Effect.fnUntraced(function* (capabilities: Capabilities 
     })
   }
 })
+
+// A PNG of the given size: random pixels, so it looks like a picture to the
+// blank check, or a single flat colour, so it looks blank.
+export const makePng = (width: number, height: number, fill: "noise" | "flat" = "noise"): Uint8Array => {
+  const chunk = (type: string, data: Uint8Array) => {
+    const body = new Uint8Array(4 + data.length)
+    body.set(new TextEncoder().encode(type), 0)
+    body.set(data, 4)
+    const out = new Uint8Array(12 + data.length)
+    const view = new DataView(out.buffer)
+    view.setUint32(0, data.length)
+    out.set(body, 4)
+    view.setUint32(8 + data.length, Bun.hash.crc32(body))
+    return out
+  }
+  const header = new Uint8Array(13)
+  const view = new DataView(header.buffer)
+  view.setUint32(0, width)
+  view.setUint32(4, height)
+  header.set([8, 2, 0, 0, 0], 8) // 8 bits per channel, RGB
+  // Each row starts with its filter type, 0 for none.
+  const rows = new Uint8Array(height * (1 + width * 3))
+  if (fill === "noise") {
+    // getRandomValues fills at most 64 KiB at a time.
+    for (let at = 0; at < rows.length; at += 65_536) {
+      crypto.getRandomValues(rows.subarray(at, Math.min(rows.length, at + 65_536)))
+    }
+    for (let row = 0; row < height; row++) rows[row * (1 + width * 3)] = 0
+  }
+  const parts = [
+    new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", header),
+    chunk("IDAT", new Uint8Array(deflateSync(rows))),
+    chunk("IEND", new Uint8Array(0))
+  ]
+  const png = new Uint8Array(parts.reduce((total, part) => total + part.length, 0))
+  let offset = 0
+  for (const part of parts) {
+    png.set(part, offset)
+    offset += part.length
+  }
+  return png
+}

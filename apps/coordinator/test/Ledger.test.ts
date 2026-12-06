@@ -48,7 +48,10 @@ test("the price list shows what is really charged", () =>
     Effect.gen(function* () {
       const client = yield* clientFor("")
       expect(yield* client.prices()).toEqual({
-        tasks: [{ task: "echo", price: 10 }],
+        tasks: [
+          { task: "echo", price: 10 },
+          { task: "image", price: 50 }
+        ],
         feePercent: 10,
         starterCredits: 100
       })
@@ -68,7 +71,7 @@ test("submitting a job holds its price", () =>
   run(
     Effect.gen(function* () {
       const { client } = yield* signUp
-      const job = yield* client.jobs.submit({ payload: echo("hello") })
+      const job = yield* client.jobs.submit({ payload: { input: echo("hello") } })
       expect(job.price).toBe(10)
       expect(job.refunded).toBe(false)
 
@@ -83,7 +86,7 @@ test("a delivered job pays the node and the network's fee", () =>
       const ledger = yield* Ledger
       const { client } = yield* signUp
       const node = yield* makeNode()
-      const job = yield* client.jobs.submit({ payload: echo("hello") })
+      const job = yield* client.jobs.submit({ payload: { input: echo("hello") } })
 
       const assignment = yield* node.poll()
       if (!assignment) return expect(assignment).not.toBeNull()
@@ -113,9 +116,9 @@ test("a job the account cannot afford is refused with the price and the balance"
       const sql = yield* SqlClient.SqlClient
       const { client } = yield* signUp
       // 100 credits buy ten jobs.
-      yield* Effect.forEach(Array.from({ length: 10 }), () => client.jobs.submit({ payload: echo("paid") }))
+      yield* Effect.forEach(Array.from({ length: 10 }), () => client.jobs.submit({ payload: { input: echo("paid") } }))
 
-      const error = yield* client.jobs.submit({ payload: echo("one too many") }).pipe(Effect.flip)
+      const error = yield* client.jobs.submit({ payload: { input: echo("one too many") } }).pipe(Effect.flip)
       expect(error._tag).toBe("InsufficientCredits")
       expect(error).toMatchObject({ price: 10, balance: 0 })
 
@@ -131,7 +134,7 @@ test("submissions racing for the last credits cannot overspend", () =>
       const { client } = yield* signUp
       const results = yield* Effect.forEach(
         Array.from({ length: 12 }),
-        () => client.jobs.submit({ payload: echo("race") }).pipe(Effect.result),
+        () => client.jobs.submit({ payload: { input: echo("race") } }).pipe(Effect.result),
         { concurrency: "unbounded" }
       )
       expect(results.filter((result) => result._tag === "Success")).toHaveLength(10)
@@ -145,18 +148,18 @@ test("a job that fails is refunded in full", () =>
       const queue = yield* JobQueue
       const { client } = yield* signUp
       const node = yield* makeNode()
-      const job = yield* client.jobs.submit({ payload: echo("doomed") })
+      const job = yield* client.jobs.submit({ payload: { input: echo("doomed") } })
 
       // The test settings allow two attempts. The node lets both leases lapse.
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(job.id)
-      yield* queue.requeueExpired
+      yield* queue.sweep
       // Back in the queue, the credits are still held.
       expect(yield* client.accounts.balance()).toMatchObject({ balance: 90, held: 10 })
 
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(job.id)
-      expect(yield* queue.requeueExpired).toEqual({ requeued: 0, failed: 1 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0 })
 
       const failed = yield* client.jobs.get({ params: { id: job.id } })
       expect(failed.status).toBe("failed")
@@ -179,12 +182,12 @@ test("a job is paid for once, to the node that delivered it", () =>
       const { client } = yield* signUp
       const quiet = yield* makeNode()
       const awake = yield* makeNode()
-      const job = yield* client.jobs.submit({ payload: echo("pass it on") })
+      const job = yield* client.jobs.submit({ payload: { input: echo("pass it on") } })
 
       const first = yield* quiet.poll()
       if (!first) return expect(first).not.toBeNull()
       yield* expireLease(job.id)
-      yield* queue.requeueExpired
+      yield* queue.sweep
 
       const second = yield* awake.poll()
       if (!second) return expect(second).not.toBeNull()
@@ -214,7 +217,7 @@ test("a node spends the credits it earned", () =>
 
       // The node serves two jobs and earns 9 credits for each.
       for (const text of ["one", "two"]) {
-        yield* client.jobs.submit({ payload: echo(text) })
+        yield* client.jobs.submit({ payload: { input: echo(text) } })
         const assignment = yield* node.poll()
         if (!assignment) return expect(assignment).not.toBeNull()
         yield* node.finish(assignment)
@@ -227,11 +230,11 @@ test("a node spends the credits it earned", () =>
       expect(yield* spender.accounts.balance()).toEqual({ accountId: key.accountId, balance: 18, held: 0 })
 
       // The key works like any other account's: the node buys a job.
-      const bought = yield* spender.jobs.submit({ payload: echo("my own request") })
+      const bought = yield* spender.jobs.submit({ payload: { input: echo("my own request") } })
       expect(bought.price).toBe(10)
       expect(yield* spender.accounts.balance()).toMatchObject({ balance: 8, held: 10 })
       // It cannot afford a second one.
-      expect((yield* spender.jobs.submit({ payload: echo("too much") }).pipe(Effect.flip))._tag).toBe(
+      expect((yield* spender.jobs.submit({ payload: { input: echo("too much") } }).pipe(Effect.flip))._tag).toBe(
         "InsufficientCredits"
       )
 
@@ -374,7 +377,7 @@ test("the database refuses to pay or refund a job twice", () =>
       const sql = yield* SqlClient.SqlClient
       const { account, client } = yield* signUp
       const node = yield* makeNode()
-      const job = yield* client.jobs.submit({ payload: echo("once") })
+      const job = yield* client.jobs.submit({ payload: { input: echo("once") } })
       const assignment = yield* node.poll()
       if (!assignment) return expect(assignment).not.toBeNull()
       yield* node.finish(assignment)

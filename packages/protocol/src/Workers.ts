@@ -55,9 +55,32 @@ export const ResultRequest = Schema.Struct({
   leaseToken: LeaseToken,
   output: JobOutput,
   // The node's signature over the job id and the hash of `output`.
-  signature: SignatureText
+  signature: SignatureText,
+  // For an image job: the image's bytes, base64 encoded in the request. Their
+  // SHA-256 must be the one in `output`.
+  image: Schema.optional(Schema.Uint8ArrayFromBase64)
 })
 export type ResultRequest = typeof ResultRequest.Type
+
+// The coordinator refused the result: the image is blank, the wrong size, or
+// not the one the output describes. The job has been failed as
+// `invalid_output` and the payer refunded, so the node is not paid.
+export class InvalidOutput extends Schema.TaggedError<InvalidOutput>()(
+  "InvalidOutput",
+  { jobId: JobId, message: Schema.String },
+  { httpApiStatus: 422 }
+) {}
+
+// A node telling the coordinator that it could not run the job, for example
+// because the model crashed. The job fails as `model_error` at once, instead
+// of waiting for the lease to run out.
+export const FailRequest = Schema.Struct({
+  jobId: JobId,
+  leaseToken: LeaseToken,
+  // What went wrong, as the client will see it.
+  reason: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000))
+})
+export type FailRequest = typeof FailRequest.Type
 
 export const ResultResponse = Schema.Struct({
   // What the job paid into the node's account.
@@ -102,7 +125,12 @@ export class WorkersApi extends HttpApiGroup.make("workers")
     HttpApiEndpoint.post("result", "/result", {
       payload: ResultRequest,
       success: ResultResponse,
-      error: [LeaseLost, InvalidSignature]
+      error: [LeaseLost, InvalidSignature, InvalidOutput]
+    }),
+    // Give up on a job the node cannot run.
+    HttpApiEndpoint.post("fail", "/fail", {
+      payload: FailRequest,
+      error: LeaseLost
     }),
     // Every node has an account that its earnings go to. This issues an API
     // key for it, which works like any other account's key.

@@ -22,7 +22,7 @@ test("submitting a job needs a valid API key", () =>
   run(
     Effect.gen(function* () {
       const stranger = yield* clientFor("im_not-a-real-key")
-      const error = yield* stranger.jobs.submit({ payload: echo("hi") }).pipe(Effect.flip)
+      const error = yield* stranger.jobs.submit({ payload: { input: echo("hi") } }).pipe(Effect.flip)
       expect(error._tag).toBe("Unauthorized")
     })
   ))
@@ -33,7 +33,7 @@ test("a job goes from queued to done with a signed receipt", () =>
       const { client } = yield* signUp
       const node = yield* makeNode()
 
-      const submitted = yield* client.jobs.submit({ payload: echo("hello") })
+      const submitted = yield* client.jobs.submit({ payload: { input: echo("hello") } })
       expect(submitted.status).toBe("queued")
       expect(submitted.attempts).toBe(0)
 
@@ -90,7 +90,7 @@ test("a held poll picks up a job that is submitted later", () =>
 
       const waiting = yield* Effect.forkChild(node.poll(2))
       yield* Effect.sleep("100 millis")
-      const submitted = yield* client.jobs.submit({ payload: echo("late") })
+      const submitted = yield* client.jobs.submit({ payload: { input: echo("late") } })
 
       const assignment = yield* Fiber.join(waiting)
       expect(assignment?.jobId).toBe(submitted.id)
@@ -103,7 +103,7 @@ test("a job is leased to only one of two nodes polling at once", () =>
       const { client } = yield* signUp
       const first = yield* makeNode()
       const second = yield* makeNode()
-      yield* client.jobs.submit({ payload: echo("only once") })
+      yield* client.jobs.submit({ payload: { input: echo("only once") } })
 
       const assignments = yield* Effect.all([first.poll(), second.poll()], { concurrency: 2 })
       expect(assignments.filter((assignment) => assignment !== null)).toHaveLength(1)
@@ -115,7 +115,7 @@ test("a node only gets the kinds of task it says it can run", () =>
     Effect.gen(function* () {
       const { client } = yield* signUp
       const idle = yield* makeNode({ tasks: [] })
-      yield* client.jobs.submit({ payload: echo("not for you") })
+      yield* client.jobs.submit({ payload: { input: echo("not for you") } })
       expect(yield* idle.poll()).toBeNull()
     })
   ))
@@ -149,7 +149,7 @@ test("a result signed by another node is rejected and the lease stays", () =>
       const { client } = yield* signUp
       const node = yield* makeNode()
       const impostor = yield* makeNode()
-      const submitted = yield* client.jobs.submit({ payload: echo("mine") })
+      const submitted = yield* client.jobs.submit({ payload: { input: echo("mine") } })
       const assignment = yield* node.poll()
       if (!assignment) return expect(assignment).not.toBeNull()
 
@@ -179,16 +179,16 @@ test("an expired lease puts the job back in the queue for another node", () =>
       const { client } = yield* signUp
       const quiet = yield* makeNode()
       const awake = yield* makeNode()
-      const submitted = yield* client.jobs.submit({ payload: echo("pass it on") })
+      const submitted = yield* client.jobs.submit({ payload: { input: echo("pass it on") } })
 
       const first = yield* quiet.poll()
       if (!first) return expect(first).not.toBeNull()
 
       // A lease that is still alive is left alone.
-      expect(yield* queue.requeueExpired).toEqual({ requeued: 0, failed: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 0 })
 
       yield* expireLease(submitted.id)
-      expect(yield* queue.requeueExpired).toEqual({ requeued: 1, failed: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0 })
       expect((yield* client.jobs.get({ params: { id: submitted.id } })).status).toBe("queued")
 
       const second = yield* awake.poll()
@@ -225,16 +225,16 @@ test("a job fails once it has used up its attempts", () =>
       const queue = yield* JobQueue
       const { client } = yield* signUp
       const node = yield* makeNode()
-      const submitted = yield* client.jobs.submit({ payload: echo("doomed") })
+      const submitted = yield* client.jobs.submit({ payload: { input: echo("doomed") } })
 
       // The test settings allow two attempts.
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(submitted.id)
-      expect(yield* queue.requeueExpired).toEqual({ requeued: 1, failed: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0 })
 
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(submitted.id)
-      expect(yield* queue.requeueExpired).toEqual({ requeued: 0, failed: 1 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0 })
 
       const failed = yield* client.jobs.get({ params: { id: submitted.id } })
       expect(failed.status).toBe("failed")
@@ -248,7 +248,7 @@ test("an account cannot read another account's job", () =>
     Effect.gen(function* () {
       const owner = yield* signUp
       const other = yield* signUp
-      const submitted = yield* owner.client.jobs.submit({ payload: echo("private") })
+      const submitted = yield* owner.client.jobs.submit({ payload: { input: echo("private") } })
 
       const error = yield* other.client.jobs.get({ params: { id: submitted.id } }).pipe(Effect.flip)
       expect(error._tag).toBe("JobNotFound")

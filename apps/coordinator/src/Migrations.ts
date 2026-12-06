@@ -127,5 +127,57 @@ export const migrations = Migrator.fromRecord({
       INSERT INTO ledger_entries (account_id, kind, amount, created_at)
       SELECT id, 'faucet', 1000, now() FROM accounts WHERE kind = 'user'
     `
+  }),
+
+  "0003_images_and_job_options": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    // Options a client can set when submitting, and why a job failed.
+    yield* sql`
+      ALTER TABLE jobs
+        ADD COLUMN expires_at timestamptz,
+        ADD COLUMN allowed_nodes jsonb,
+        ADD COLUMN client_ref text,
+        ADD COLUMN error_code text CHECK (
+          error_code IN ('expired', 'cancelled', 'attempts_exhausted', 'model_error', 'invalid_output')
+        ),
+        ADD COLUMN error_message text,
+        ADD COLUMN completed_device text
+    `
+    // Jobs that failed before failures had a reason ran out of attempts.
+    yield* sql`
+      UPDATE jobs SET error_code = 'attempts_exhausted', error_message = 'Every node that took the job stopped answering'
+      WHERE status = 'failed'
+    `
+    // A failed job always says why, and only a failed job has a reason.
+    yield* sql`ALTER TABLE jobs ADD CHECK ((status = 'failed') = (error_code IS NOT NULL))`
+    // One job per reference and account, so a retried submit finds the first.
+    yield* sql`CREATE UNIQUE INDEX jobs_client_ref ON jobs (account_id, client_ref) WHERE client_ref IS NOT NULL`
+    yield* sql`CREATE INDEX jobs_expiring ON jobs (expires_at) WHERE status = 'queued' AND expires_at IS NOT NULL`
+
+    // The image of each finished image job. Its bytes are kept in the bucket
+    // and deleted a while after the job is done. The row stays, to say what
+    // the image was.
+    yield* sql`
+      CREATE TABLE images (
+        job_id uuid PRIMARY KEY REFERENCES jobs (id),
+        sha256 text NOT NULL,
+        mime text NOT NULL,
+        width integer NOT NULL,
+        height integer NOT NULL,
+        bytes integer NOT NULL,
+        stored_at timestamptz NOT NULL,
+        deleted_at timestamptz
+      )
+    `
+    yield* sql`CREATE INDEX images_kept ON images (stored_at) WHERE deleted_at IS NULL`
+
+    // Image bytes, for a coordinator that runs without a bucket.
+    yield* sql`
+      CREATE TABLE image_blobs (
+        job_id uuid PRIMARY KEY REFERENCES jobs (id),
+        data bytea NOT NULL
+      )
+    `
   })
 })

@@ -2,8 +2,15 @@ import {
   type AccountId,
   type Assignment,
   type Capabilities,
+  ImageHeader,
+  ImageMime,
+  type ImageOutput,
+  ImageNotFound,
   InsufficientCredits,
+  InvalidOutput,
+  InvalidSignature,
   Job,
+  JobErrorCode,
   JobId,
   JobInput,
   JobNotFound,
@@ -11,21 +18,26 @@ import {
   JobStatus,
   type LeaseToken,
   LeaseLost,
+  ModelInfo,
+  NetworkStatus,
   NodeId,
   type ResultResponse,
   Sha256Hex,
   SignatureText,
   Signing,
-  InvalidSignature
+  type SubmitJob,
+  TaskKind,
+  UnsupportedImageSize
 } from "@impossible-mesh/protocol"
 import { Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { Base64Url } from "effect/encoding"
 import { SqlClient } from "effect/sql"
 import { Accounts } from "./Accounts.ts"
+import { ImageStore, type StoredImage } from "./ImageStore.ts"
 import { Ledger } from "./Ledger.ts"
 import { TREASURY_ACCOUNT_ID } from "./Migrations.ts"
-import { LedgerSettings, QueueSettings } from "./Settings.ts"
+import { ImageSettings, LedgerSettings, QueueSettings } from "./Settings.ts"
 
 const JobRow = Schema.Struct({
   id: JobId,
@@ -33,14 +45,22 @@ const JobRow = Schema.Struct({
   input: JobInput,
   attempts: Schema.Int,
   created_at: Schema.DateTimeUtcFromDate,
+  queue_position: Schema.NullOr(Schema.Int),
+  leased_by: Schema.NullOr(NodeId),
   leased_at: Schema.NullOr(Schema.DateTimeUtcFromDate),
+  expires_at: Schema.NullOr(Schema.DateTimeUtcFromDate),
+  allowed_nodes: Schema.NullOr(Schema.Array(NodeId)),
+  client_ref: Schema.NullOr(Schema.String),
   output: Schema.NullOr(JobOutput),
   output_hash: Schema.NullOr(Sha256Hex),
   signature: Schema.NullOr(SignatureText),
   completed_by: Schema.NullOr(NodeId),
   completed_at: Schema.NullOr(Schema.DateTimeUtcFromDate),
+  completed_device: Schema.NullOr(Schema.String),
   price: Schema.Int,
-  fee: Schema.NullOr(Schema.Int)
+  fee: Schema.NullOr(Schema.Int),
+  error_code: Schema.NullOr(JobErrorCode),
+  error_message: Schema.NullOr(Schema.String)
 })
 
 const decodeJobRow = Schema.decodeUnknownEffect(JobRow)
@@ -51,6 +71,12 @@ const toJob = (row: typeof JobRow.Type): Job => ({
   input: row.input,
   attempts: row.attempts,
   createdAt: row.created_at,
+  queuePosition: row.status === "queued" ? row.queue_position : null,
+  leasedBy: row.status === "leased" ? row.leased_by : null,
+  leasedAt: row.status === "leased" ? row.leased_at : null,
+  expiresAt: row.expires_at,
+  nodes: row.allowed_nodes,
+  clientRef: row.client_ref,
   price: row.price,
   // A job that fails is refunded in the same step that fails it.
   refunded: row.status === "failed" && row.price > 0,
@@ -59,6 +85,7 @@ const toJob = (row: typeof JobRow.Type): Job => ({
     row.status === "done" && row.completed_by && row.output_hash && row.signature && row.leased_at && row.completed_at
       ? {
           nodeId: row.completed_by,
+          device: row.completed_device,
           outputHash: row.output_hash,
           signature: row.signature,
           startedAt: row.leased_at,
@@ -67,27 +94,70 @@ const toJob = (row: typeof JobRow.Type): Job => ({
           paidToNode: row.price - (row.fee ?? 0),
           fee: row.fee ?? 0
         }
+      : null,
+  error:
+    row.status === "failed" && row.error_code !== null
+      ? { code: row.error_code, message: row.error_message ?? "" }
       : null
 })
+
+const NodeRow = Schema.Struct({
+  id: NodeId,
+  capabilities: Schema.Struct({
+    tasks: Schema.Array(Schema.String),
+    models: Schema.optional(Schema.Array(ModelInfo)),
+    device: Schema.optional(Schema.String)
+  }),
+  last_seen_at: Schema.DateTimeUtcFromDate,
+  busy: Schema.Boolean
+})
+
+const decodeNodeRows = Schema.decodeUnknownEffect(Schema.Array(NodeRow))
+const isTaskKind = Schema.is(TaskKind)
+
+const ImageRow = Schema.Struct({
+  task: TaskKind,
+  status: JobStatus,
+  mime: Schema.NullOr(ImageMime),
+  deleted_at: Schema.NullOr(Schema.DateTimeUtcFromDate)
+})
+
+const decodeImageRows = Schema.decodeUnknownEffect(Schema.Array(ImageRow))
+
+// The image a node handed in, checked and ready to store.
+interface CheckedImage {
+  readonly output: ImageOutput
+  readonly bytes: Uint8Array
+}
+
+// A failed job and the credits held for it, so they can be refunded.
+interface FailedRow {
+  readonly id: JobId
+  readonly account_id: AccountId
+  readonly price: number
+}
 
 // The job queue and its leases, kept in Postgres, and the credits that move
 // with each job.
 //
 // A job is leased to one node at a time. The node keeps the lease alive with
-// heartbeats. If the heartbeats stop, the lease runs out and `requeueExpired`
-// puts the job back in the queue, or fails it once it has used up its
-// attempts.
+// heartbeats. If the heartbeats stop, the lease runs out and `sweep` puts the
+// job back in the queue, or fails it once it has used up its attempts.
 //
 // The job's price is held from the payer when the job is submitted. When a
 // node delivers, the held credits are split between the node and the network's
-// fee. When the job fails, they go back to the payer. Each of those happens in
-// one transaction with the job's change of status, so credits can neither
-// vanish nor be paid twice.
+// fee. When the job fails, for whatever reason, they go back to the payer. Each
+// of those happens in one transaction with the job's change of status, so
+// credits can neither vanish nor be paid twice.
 export class JobQueue extends Context.Service<
   JobQueue,
   {
-    submit(accountId: AccountId, input: JobInput): Effect.Effect<Job, InsufficientCredits>
+    submit(accountId: AccountId, request: SubmitJob): Effect.Effect<Job, InsufficientCredits | UnsupportedImageSize>
     get(accountId: AccountId, id: JobId): Effect.Effect<Job, JobNotFound>
+    // Fail a job that has not finished as `cancelled`.
+    cancel(accountId: AccountId, id: JobId): Effect.Effect<Job, JobNotFound>
+    // Where to get the image of a finished image job.
+    image(accountId: AccountId, id: JobId): Effect.Effect<StoredImage & { readonly mime: ImageMime }, ImageNotFound>
     // The credits held for the account's jobs that are still queued or running.
     held(accountId: AccountId): Effect.Effect<number>
     // Record that a node is alive and what it can run.
@@ -99,9 +169,18 @@ export class JobQueue extends Context.Service<
       id: JobId,
       leaseToken: LeaseToken,
       output: JobOutput,
-      signature: SignatureText
-    ): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature>
-    readonly requeueExpired: Effect.Effect<{ readonly requeued: number; readonly failed: number }>
+      signature: SignatureText,
+      image: Uint8Array | undefined
+    ): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature | InvalidOutput>
+    // The node holding the lease gave up on the job.
+    fail(id: JobId, leaseToken: LeaseToken, reason: string): Effect.Effect<void, LeaseLost>
+    // The nodes online now and the jobs waiting for them.
+    readonly network: Effect.Effect<NetworkStatus>
+    // Requeue or fail jobs whose lease ran out, and fail queued jobs that
+    // expired.
+    readonly sweep: Effect.Effect<{ readonly requeued: number; readonly failed: number; readonly expired: number }>
+    // Delete the bytes of images kept longer than their retention.
+    readonly purgeImages: Effect.Effect<number>
   }
 >()("@impossible-mesh/coordinator/JobQueue") {
   static readonly layer = Layer.effect(
@@ -113,19 +192,78 @@ export class JobQueue extends Context.Service<
       const signer = yield* Signature.Signature
       const accounts = yield* Accounts
       const ledger = yield* Ledger
+      const store = yield* ImageStore
+
+      // A job as its account sees it, with its place in the queue.
+      const selectJob = (accountId: AccountId, id: JobId) =>
+        sql`
+          SELECT j.*,
+            CASE WHEN j.status = 'queued' THEN (
+              SELECT count(*)::int FROM jobs q
+              WHERE q.status = 'queued' AND q.task = j.task AND (q.created_at, q.id) < (j.created_at, j.id)
+            ) END AS queue_position
+          FROM jobs j
+          WHERE j.id = ${id} AND j.account_id = ${accountId}
+        `.pipe(
+          Effect.flatMap((rows) =>
+            rows[0] === undefined
+              ? Effect.succeed(Option.none<Job>())
+              : Effect.map(decodeJobRow(rows[0]), (row) => Option.some(toJob(row)))
+          ),
+          Effect.orDie
+        )
+
+      // Give the payers of failed jobs their credits back. Call it in the
+      // transaction that failed the jobs.
+      const refund = Effect.fnUntraced(function* (rows: ReadonlyArray<FailedRow>) {
+        for (const job of rows) {
+          yield* ledger.append({ accountId: job.account_id, kind: "refund", amount: job.price, jobId: job.id })
+        }
+      })
 
       const submit = Effect.fn("JobQueue.submit")(
-        function* (accountId: AccountId, input: JobInput) {
+        function* (accountId: AccountId, request: SubmitJob) {
           const settings = yield* LedgerSettings
+          const imageSettings = yield* ImageSettings
+          let input = request.input
+          if (input.task === "image") {
+            const { width, height } = input
+            if (!imageSettings.sizes.some((size) => size.width === width && size.height === height)) {
+              const listed = imageSettings.sizes.map((size) => `${size.width}x${size.height}`).join(", ")
+              return yield* new UnsupportedImageSize({
+                message: `The network makes images of ${listed}, not ${width}x${height}`,
+                sizes: imageSettings.sizes
+              })
+            }
+            // The seed is fixed before the job is queued, so whichever node
+            // runs it, and any re-run, makes the same image.
+            if (input.seed === undefined) {
+              const bytes = yield* random.randomBytes(4)
+              input = { ...input, seed: new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) }
+            }
+          }
           const price = settings.prices[input.task]
           const id = (yield* random.uuidV4()) as JobId
           const now = yield* DateTime.now
+          const expiresAt =
+            request.expiresInSeconds === undefined
+              ? null
+              : DateTime.toDate(DateTime.addDuration(now, Duration.seconds(request.expiresInSeconds)))
 
           return yield* sql.withTransaction(
             Effect.gen(function* () {
               // Two submissions at once must not both spend the same credits,
               // so the balance is read and spent while holding the account.
+              // Holding it also makes a repeated client reference safe.
               yield* ledger.lock(accountId)
+              if (request.clientRef !== undefined) {
+                const existing = yield* sql<{ id: JobId }>`
+                  SELECT id FROM jobs WHERE account_id = ${accountId} AND client_ref = ${request.clientRef}
+                `
+                if (existing[0] !== undefined) {
+                  return Option.getOrThrow(yield* selectJob(accountId, existing[0].id))
+                }
+              }
               const balance = yield* ledger.balance(accountId)
               if (balance < price) {
                 return yield* new InsufficientCredits({
@@ -134,28 +272,81 @@ export class JobQueue extends Context.Service<
                   balance
                 })
               }
-              const rows = yield* sql`
-                INSERT INTO jobs (id, account_id, task, input, status, created_at, price)
+              yield* sql`
+                INSERT INTO jobs (id, account_id, task, input, status, created_at, price, expires_at, allowed_nodes, client_ref)
                 VALUES (
                   ${id}, ${accountId}, ${input.task}, ${JSON.stringify(input)}::jsonb, 'queued',
-                  ${DateTime.toDate(now)}, ${price}
+                  ${DateTime.toDate(now)}, ${price}, ${expiresAt},
+                  ${request.nodes === undefined ? null : JSON.stringify(request.nodes)}::jsonb,
+                  ${request.clientRef ?? null}
                 )
-                RETURNING *
               `
               yield* ledger.append({ accountId, kind: "hold", amount: -price, jobId: id })
-              return toJob(yield* decodeJobRow(rows[0]))
+              return Option.getOrThrow(yield* selectJob(accountId, id))
             })
           )
         },
-        Effect.catchTags({ SqlError: Effect.die, SchemaError: Effect.die })
+        Effect.catchTags({ SqlError: Effect.die })
       )
 
       const get = Effect.fn("JobQueue.get")(function* (accountId: AccountId, id: JobId) {
-        const rows = yield* sql`SELECT * FROM jobs WHERE id = ${id} AND account_id = ${accountId}`.pipe(Effect.orDie)
-        if (rows.length === 0) {
+        const job = yield* selectJob(accountId, id)
+        if (Option.isNone(job)) {
           return yield* new JobNotFound({ id })
         }
-        return toJob(yield* decodeJobRow(rows[0]).pipe(Effect.orDie))
+        return job.value
+      })
+
+      const cancel = Effect.fn("JobQueue.cancel")(function* (accountId: AccountId, id: JobId) {
+        const now = DateTime.toDate(yield* DateTime.now)
+        yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              // Clearing the lease token means the node working on the job gets
+              // LeaseLost at its next heartbeat, and cannot hand in a result.
+              const rows = yield* sql<FailedRow>`
+              UPDATE jobs
+              SET status = 'failed',
+                  error_code = 'cancelled',
+                  error_message = 'The job was cancelled',
+                  completed_at = ${now},
+                  lease_token = NULL,
+                  lease_expires_at = NULL
+              WHERE id = ${id} AND account_id = ${accountId} AND status IN ('queued', 'leased')
+              RETURNING id, account_id, price
+            `
+              yield* refund(rows)
+            })
+          )
+          .pipe(Effect.orDie)
+        return yield* get(accountId, id)
+      })
+
+      const image = Effect.fn("JobQueue.image")(function* (accountId: AccountId, id: JobId) {
+        const rows = yield* sql`
+          SELECT j.task, j.status, i.mime, i.deleted_at
+          FROM jobs j LEFT JOIN images i ON i.job_id = j.id
+          WHERE j.id = ${id} AND j.account_id = ${accountId}
+        `.pipe(Effect.flatMap(decodeImageRows), Effect.orDie)
+        const row = rows[0]
+        const missing = (message: string) => new ImageNotFound({ id, message })
+        if (row === undefined) {
+          return yield* missing("There is no such job")
+        }
+        if (row.task !== "image") {
+          return yield* missing("The job is not an image job")
+        }
+        if (row.status !== "done" || row.mime === null) {
+          return yield* missing(`The job is ${row.status}, so it has no image yet`)
+        }
+        if (row.deleted_at !== null) {
+          const settings = yield* ImageSettings
+          return yield* missing(
+            `The image was deleted. Images are kept for ${Duration.format(settings.retention)} after the job is done`
+          )
+        }
+        const stored = yield* store.open(id).pipe(Effect.orDie)
+        return { ...stored, mime: row.mime }
       })
 
       const held = Effect.fn("JobQueue.held")(function* (accountId: AccountId) {
@@ -184,6 +375,12 @@ export class JobQueue extends Context.Service<
         const now = yield* DateTime.now
         const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
         const leaseToken = Base64Url.encode(yield* random.randomBytes(32)) as LeaseToken
+        // A job that names a model only goes to a node that lists it.
+        const models = (capabilities.models ?? []).map((model) => model.name)
+        const modelFits =
+          models.length === 0
+            ? sql`input->>'model' IS NULL`
+            : sql`(input->>'model' IS NULL OR input->>'model' IN ${sql.in(models)})`
 
         // SKIP LOCKED lets several polls run at once without two of them
         // taking the same job.
@@ -197,7 +394,11 @@ export class JobQueue extends Context.Service<
               lease_expires_at = ${DateTime.toDate(leaseExpiresAt)}
           WHERE id = (
             SELECT id FROM jobs
-            WHERE status = 'queued' AND task IN ${sql.in(capabilities.tasks)}
+            WHERE status = 'queued'
+              AND task IN ${sql.in(capabilities.tasks)}
+              AND (expires_at IS NULL OR expires_at > ${DateTime.toDate(now)})
+              AND (allowed_nodes IS NULL OR allowed_nodes @> ${JSON.stringify([nodeId])}::jsonb)
+              AND ${modelFits}
             ORDER BY created_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -220,29 +421,118 @@ export class JobQueue extends Context.Service<
 
       const heartbeat = Effect.fn("JobQueue.heartbeat")(function* (id: JobId, leaseToken: LeaseToken) {
         const settings = yield* QueueSettings
-        const leaseExpiresAt = DateTime.addDuration(yield* DateTime.now, settings.leaseDuration)
-        const rows = yield* sql`
+        const now = yield* DateTime.now
+        const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
+        const rows = yield* sql<{ leased_by: NodeId }>`
           UPDATE jobs SET lease_expires_at = ${DateTime.toDate(leaseExpiresAt)}
           WHERE id = ${id} AND status = 'leased' AND lease_token = ${leaseToken}
-          RETURNING id
+          RETURNING leased_by
         `.pipe(Effect.orDie)
-        if (rows.length === 0) {
+        const row = rows[0]
+        if (row === undefined) {
           return yield* new LeaseLost({ jobId: id })
         }
+        // A node that is busy with a job does not poll, so its heartbeats are
+        // what keep it listed as online.
+        yield* sql`UPDATE nodes SET last_seen_at = ${DateTime.toDate(now)} WHERE id = ${row.leased_by}`.pipe(
+          Effect.orDie
+        )
         return leaseExpiresAt
       })
 
+      // Fail the leased job, if the lease is still the caller's. Refunds the
+      // payer. Returns false when the lease was already gone.
+      const failLeased = Effect.fnUntraced(function* (
+        id: JobId,
+        leaseToken: LeaseToken,
+        code: JobErrorCode,
+        message: string
+      ) {
+        const now = DateTime.toDate(yield* DateTime.now)
+        return yield* sql
+          .withTransaction(
+            Effect.gen(function* () {
+              const rows = yield* sql<FailedRow>`
+              UPDATE jobs
+              SET status = 'failed',
+                  error_code = ${code},
+                  error_message = ${message},
+                  completed_at = ${now},
+                  lease_token = NULL,
+                  lease_expires_at = NULL
+              WHERE id = ${id} AND status = 'leased' AND lease_token = ${leaseToken}
+              RETURNING id, account_id, price
+            `
+              yield* refund(rows)
+              return rows.length > 0
+            })
+          )
+          .pipe(Effect.orDie)
+      })
+
+      // What is wrong with an image result, if anything.
+      const checkImage = Effect.fnUntraced(function* (
+        input: JobInput,
+        output: ImageOutput,
+        bytes: Uint8Array | undefined
+      ): Effect.fn.Return<string | undefined> {
+        if (input.task !== "image") {
+          return "The job is not an image job"
+        }
+        if (bytes === undefined) {
+          return "The result has no image"
+        }
+        const settings = yield* ImageSettings
+        if (bytes.length > settings.maxBytes) {
+          return `The image is ${bytes.length} bytes, more than the ${settings.maxBytes} allowed`
+        }
+        const sha256 = yield* digest.digestHex(Digest.sha256, bytes)
+        if (sha256 !== output.image.sha256) {
+          return "The image's SHA-256 is not the one in the output"
+        }
+        if (bytes.length !== output.image.bytes) {
+          return `The image is ${bytes.length} bytes, not the ${output.image.bytes} the output says`
+        }
+        const header = ImageHeader.read(bytes)
+        if (header === undefined) {
+          return "The image is not a PNG, JPEG or WebP file"
+        }
+        if (header.mime !== output.image.mime) {
+          return `The image is ${header.mime}, not the ${output.image.mime} the output says`
+        }
+        if (header.width !== output.image.width || header.height !== output.image.height) {
+          return `The image is ${header.width}x${header.height}, not the ${output.image.width}x${output.image.height} the output says`
+        }
+        if (header.width !== input.width || header.height !== input.height) {
+          return `The image is ${header.width}x${header.height}, but ${input.width}x${input.height} was asked for`
+        }
+        if (input.seed !== undefined && output.seed !== input.seed) {
+          return `The image was made with seed ${output.seed}, but the job asked for ${input.seed}`
+        }
+        if (ImageHeader.looksBlank(header, bytes.length)) {
+          return "The image is blank"
+        }
+        return undefined
+      })
+
       const complete = Effect.fn("JobQueue.complete")(
-        function* (id: JobId, leaseToken: LeaseToken, output: JobOutput, signature: SignatureText) {
+        function* (
+          id: JobId,
+          leaseToken: LeaseToken,
+          output: JobOutput,
+          signature: SignatureText,
+          imageBytes: Uint8Array | undefined
+        ) {
           const settings = yield* LedgerSettings
-          const leased = yield* sql<{ leased_by: NodeId; price: number }>`
-            SELECT leased_by, price FROM jobs
+          const leased = yield* sql<{ leased_by: NodeId; price: number; input: unknown }>`
+            SELECT leased_by, price, input FROM jobs
             WHERE id = ${id} AND status = 'leased' AND lease_token = ${leaseToken}
           `
           const holder = leased[0]
           if (holder === undefined) {
             return yield* new LeaseLost({ jobId: id })
           }
+          const input = yield* Schema.decodeUnknownEffect(JobInput)(holder.input).pipe(Effect.orDie)
 
           // The result must be signed by the node that holds the lease.
           const outputHash = yield* Signing.hashOutput(output)
@@ -251,11 +541,32 @@ export class JobQueue extends Context.Service<
             return yield* new InvalidSignature({ message: "The result is not signed by the node that holds the lease" })
           }
 
+          // A result that does not answer the job fails it, and the payer
+          // gets the credits back.
+          let checked: CheckedImage | undefined
+          const problem =
+            output.task !== input.task
+              ? `The job is ${input.task}, but the result is ${output.task}`
+              : output.task === "image"
+                ? yield* checkImage(input, output, imageBytes)
+                : undefined
+          if (problem !== undefined) {
+            const failed = yield* failLeased(id, leaseToken, "invalid_output", problem)
+            if (!failed) {
+              return yield* new LeaseLost({ jobId: id })
+            }
+            return yield* new InvalidOutput({ jobId: id, message: problem })
+          }
+          if (output.task === "image" && imageBytes !== undefined) {
+            checked = { output, bytes: imageBytes }
+            yield* store.put(id, imageBytes, output.image.mime).pipe(Effect.orDie)
+          }
+
           // The network keeps its fee, rounded down to a whole credit, and
           // the node gets the rest of what the payer was charged.
           const fee = Math.floor((holder.price * settings.feePercent) / 100)
           const earned = holder.price - fee
-          const now = yield* DateTime.now
+          const now = DateTime.toDate(yield* DateTime.now)
 
           return yield* sql.withTransaction(
             Effect.gen(function* () {
@@ -268,7 +579,8 @@ export class JobQueue extends Context.Service<
                     output_hash = ${outputHash},
                     signature = ${signature},
                     completed_by = leased_by,
-                    completed_at = ${DateTime.toDate(now)},
+                    completed_at = ${now},
+                    completed_device = (SELECT capabilities->>'device' FROM nodes WHERE nodes.id = jobs.leased_by),
                     fee = ${fee},
                     lease_token = NULL,
                     lease_expires_at = NULL
@@ -277,6 +589,13 @@ export class JobQueue extends Context.Service<
               `
               if (rows.length === 0) {
                 return yield* new LeaseLost({ jobId: id })
+              }
+              if (checked !== undefined) {
+                const { image } = checked.output
+                yield* sql`
+                  INSERT INTO images (job_id, sha256, mime, width, height, bytes, stored_at)
+                  VALUES (${id}, ${image.sha256}, ${image.mime}, ${image.width}, ${image.height}, ${image.bytes}, ${now})
+                `
               }
               const nodeAccount = yield* accounts.ofNode(holder.leased_by)
               yield* ledger.append({ accountId: nodeAccount, kind: "earn", amount: earned, jobId: id })
@@ -290,14 +609,56 @@ export class JobQueue extends Context.Service<
         Effect.provideService(Signature.Signature, signer)
       )
 
-      const requeueExpired = Effect.gen(function* () {
+      const fail = Effect.fn("JobQueue.fail")(function* (id: JobId, leaseToken: LeaseToken, reason: string) {
+        const failed = yield* failLeased(id, leaseToken, "model_error", reason)
+        if (!failed) {
+          return yield* new LeaseLost({ jobId: id })
+        }
+      })
+
+      const network = Effect.gen(function* () {
+        const settings = yield* QueueSettings
+        const imageSettings = yield* ImageSettings
+        const since = DateTime.toDate(DateTime.subtractDuration(yield* DateTime.now, settings.onlineWindow))
+        const nodes = yield* sql`
+          SELECT n.id, n.capabilities, n.last_seen_at,
+            EXISTS (SELECT 1 FROM jobs j WHERE j.status = 'leased' AND j.leased_by = n.id) AS busy
+          FROM nodes n
+          WHERE n.last_seen_at > ${since}
+          ORDER BY n.last_seen_at DESC
+          LIMIT 500
+        `.pipe(Effect.flatMap(decodeNodeRows))
+        const queued = yield* sql<{ task: string; count: number }>`
+          SELECT task, count(*)::int AS count FROM jobs WHERE status = 'queued' GROUP BY task
+        `
+        return {
+          nodes: nodes.map((node) => ({
+            nodeId: node.id,
+            tasks: node.capabilities.tasks.filter(isTaskKind),
+            models: node.capabilities.models ?? [],
+            device: node.capabilities.device ?? null,
+            lastSeenAt: node.last_seen_at,
+            busy: node.busy
+          })),
+          queued: TaskKind.literals.map((task) => ({
+            task,
+            count: queued.find((row) => row.task === task)?.count ?? 0
+          })),
+          imageSizes: imageSettings.sizes
+        }
+      }).pipe(Effect.orDie, Effect.withSpan("JobQueue.network"))
+
+      const sweep = Effect.gen(function* () {
         const settings = yield* QueueSettings
         const now = DateTime.toDate(yield* DateTime.now)
         return yield* sql.withTransaction(
           Effect.gen(function* () {
-            const rows = yield* sql<{ id: JobId; status: JobStatus; account_id: AccountId; price: number }>`
+            const leases = yield* sql<FailedRow & { status: JobStatus }>`
               UPDATE jobs
               SET status = CASE WHEN attempts >= ${settings.maxAttempts} THEN 'failed' ELSE 'queued' END,
+                  error_code = CASE WHEN attempts >= ${settings.maxAttempts} THEN 'attempts_exhausted' END,
+                  error_message = CASE WHEN attempts >= ${settings.maxAttempts}
+                    THEN 'Every node that took the job stopped answering' END,
                   completed_at = CASE WHEN attempts >= ${settings.maxAttempts} THEN ${now}::timestamptz END,
                   leased_by = NULL,
                   lease_token = NULL,
@@ -308,24 +669,60 @@ export class JobQueue extends Context.Service<
             `
             // A job that is out of attempts will never be delivered, so the
             // payer gets the held credits back.
-            const failed = rows.filter((row) => row.status === "failed")
-            for (const job of failed) {
-              yield* ledger.append({ accountId: job.account_id, kind: "refund", amount: job.price, jobId: job.id })
-            }
-            return { requeued: rows.length - failed.length, failed: failed.length }
+            const failed = leases.filter((row) => row.status === "failed")
+            yield* refund(failed)
+
+            // A job nobody took before its expiry is not wanted any more.
+            const expired = yield* sql<FailedRow>`
+              UPDATE jobs
+              SET status = 'failed',
+                  error_code = 'expired',
+                  error_message = 'No node took the job before it expired',
+                  completed_at = ${now}
+              WHERE status = 'queued' AND expires_at <= ${now}
+              RETURNING id, account_id, price
+            `
+            yield* refund(expired)
+            return { requeued: leases.length - failed.length, failed: failed.length, expired: expired.length }
           })
         )
-      }).pipe(Effect.orDie, Effect.withSpan("JobQueue.requeueExpired"))
+      }).pipe(Effect.orDie, Effect.withSpan("JobQueue.sweep"))
+
+      const purgeImages = Effect.gen(function* () {
+        const settings = yield* ImageSettings
+        const before = DateTime.toDate(DateTime.subtractDuration(yield* DateTime.now, settings.retention))
+        const rows = yield* sql<{ job_id: JobId }>`
+          SELECT job_id FROM images WHERE deleted_at IS NULL AND stored_at < ${before} ORDER BY stored_at LIMIT 100
+        `
+        let purged = 0
+        for (const { job_id } of rows) {
+          // An image that cannot be deleted now is tried again next time.
+          const removed = yield* store.remove(job_id).pipe(
+            Effect.as(true),
+            Effect.catch((error) => Effect.logWarning(`${error.message} (job ${job_id})`).pipe(Effect.as(false)))
+          )
+          if (removed) {
+            yield* sql`UPDATE images SET deleted_at = ${DateTime.toDate(yield* DateTime.now)} WHERE job_id = ${job_id}`
+            purged += 1
+          }
+        }
+        return purged
+      }).pipe(Effect.orDie, Effect.withSpan("JobQueue.purgeImages"))
 
       return JobQueue.of({
         submit,
         get,
+        cancel,
+        image,
         held,
         seen,
         lease,
         heartbeat,
         complete,
-        requeueExpired
+        fail,
+        network,
+        sweep,
+        purgeImages
       })
     })
   )
