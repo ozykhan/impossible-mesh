@@ -1,4 +1,6 @@
 import {
+  type FailRequest,
+  type InvalidOutput,
   type InvalidSignature,
   type LeaseLost,
   MeshApi,
@@ -28,7 +30,11 @@ export class Coordinator extends Context.Service<
     heartbeat(
       lease: Pick<ResultRequest, "jobId" | "leaseToken">
     ): Effect.Effect<DateTime.Utc, LeaseLost | CoordinatorUnreachable>
-    result(request: ResultRequest): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature | CoordinatorUnreachable>
+    result(
+      request: ResultRequest
+    ): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature | InvalidOutput | CoordinatorUnreachable>
+    // Give up on a job this node cannot run.
+    fail(request: FailRequest): Effect.Effect<void, LeaseLost | CoordinatorUnreachable>
     // Ask for an API key to this node's account, to spend what it earned.
     apiKey(request: NodeApiKeyRequest): Effect.Effect<NodeApiKey, InvalidSignature | CoordinatorUnreachable>
   }
@@ -54,6 +60,7 @@ export class Coordinator extends Context.Service<
             Effect.catchTags(transport)
           ),
         result: (payload) => client.result({ payload }).pipe(Effect.catchTags(transport)),
+        fail: (payload) => client.fail({ payload }).pipe(Effect.catchTags(transport)),
         apiKey: (payload) => client.apiKey({ payload }).pipe(Effect.catchTags(transport))
       })
     })

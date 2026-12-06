@@ -1,7 +1,8 @@
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
 import { Credits } from "./Credits.ts"
-import { TaskKind } from "./Task.ts"
+import { NodeId } from "./Ids.ts"
+import { ImageSize, ModelInfo, TaskKind } from "./Task.ts"
 
 export const Health = Schema.Struct({
   status: Schema.Literal("ok")
@@ -20,6 +21,31 @@ export const Prices = Schema.Struct({
 })
 export type Prices = typeof Prices.Type
 
+// A node that has been heard from recently, and what it can run.
+export const NetworkNode = Schema.Struct({
+  nodeId: NodeId,
+  tasks: Schema.Array(TaskKind),
+  models: Schema.Array(ModelInfo),
+  device: Schema.NullOr(Schema.String),
+  lastSeenAt: Schema.DateTimeUtc,
+  // True while the node holds a job.
+  busy: Schema.Boolean
+})
+export type NetworkNode = typeof NetworkNode.Type
+
+// What the network can do right now, so a client can tell before submitting
+// whether any node is around to take its job.
+export const NetworkStatus = Schema.Struct({
+  // The nodes that polled for work or sent a heartbeat in the last minute.
+  // A node that is asleep or offline is not listed.
+  nodes: Schema.Array(NetworkNode),
+  // How many jobs of each kind are waiting for a node.
+  queued: Schema.Array(Schema.Struct({ task: TaskKind, count: Schema.Int })),
+  // The image sizes the coordinator accepts.
+  imageSizes: Schema.Array(ImageSize)
+})
+export type NetworkStatus = typeof NetworkStatus.Type
+
 // Top level groups are added to the root of the derived client: `client.health()`.
 export class SystemApi extends HttpApiGroup.make("system", { topLevel: true }).add(
   HttpApiEndpoint.get("health", "/health", {
@@ -27,5 +53,8 @@ export class SystemApi extends HttpApiGroup.make("system", { topLevel: true }).a
   }),
   HttpApiEndpoint.get("prices", "/prices", {
     success: Prices
+  }),
+  HttpApiEndpoint.get("network", "/network", {
+    success: NetworkStatus
   })
 ) {}

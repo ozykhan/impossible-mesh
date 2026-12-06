@@ -10,23 +10,29 @@ import {
 } from "@impossible-mesh/protocol"
 import { Clock, Duration, Effect, Layer, Option, Redacted, Schedule } from "effect"
 import { Signature } from "effect/crypto"
-import type { HttpServerRequest } from "effect/http"
+import { type HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Accounts } from "./Accounts.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
 import { LedgerSettings, QueueSettings } from "./Settings.ts"
 
-export const SystemHandlers = HttpApiBuilder.group(MeshApi, "system", (handlers) =>
-  handlers.handleAll({
-    health: () => Effect.succeed({ status: "ok" as const }),
-    prices: Effect.fn(function* () {
-      const settings = yield* LedgerSettings
-      return {
-        tasks: TaskKind.literals.map((task) => ({ task, price: settings.prices[task] })),
-        feePercent: settings.feePercent,
-        starterCredits: settings.starterCredits
-      }
+export const SystemHandlers = HttpApiBuilder.group(
+  MeshApi,
+  "system",
+  Effect.fn(function* (handlers) {
+    const queue = yield* JobQueue
+    return handlers.handleAll({
+      health: () => Effect.succeed({ status: "ok" as const }),
+      prices: Effect.fn(function* () {
+        const settings = yield* LedgerSettings
+        return {
+          tasks: TaskKind.literals.map((task) => ({ task, price: settings.prices[task] })),
+          feePercent: settings.feePercent,
+          starterCredits: settings.starterCredits
+        }
+      }),
+      network: () => queue.network
     })
   })
 )
@@ -103,6 +109,20 @@ export const JobsHandlers = HttpApiBuilder.group(
       get: Effect.fn(function* ({ params }) {
         const account = yield* CurrentAccount
         return yield* queue.get(account.id, params.id)
+      }),
+      cancel: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        return yield* queue.cancel(account.id, params.id)
+      }),
+      // The bytes when the coordinator keeps them itself, otherwise a redirect
+      // to a short-lived link into the bucket.
+      image: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        const image = yield* queue.image(account.id, params.id)
+        const headers = { "cache-control": "private, no-store" }
+        return image._tag === "Bytes"
+          ? HttpServerResponse.uint8Array(image.bytes, { contentType: image.mime, headers })
+          : HttpServerResponse.redirect(image.url, { status: 302, headers })
       })
     })
   })
@@ -166,7 +186,9 @@ export const WorkersHandlers = HttpApiBuilder.group(
         const leaseExpiresAt = yield* queue.heartbeat(payload.jobId, payload.leaseToken)
         return { leaseExpiresAt }
       }),
-      result: ({ payload }) => queue.complete(payload.jobId, payload.leaseToken, payload.output, payload.signature),
+      result: ({ payload }) =>
+        queue.complete(payload.jobId, payload.leaseToken, payload.output, payload.signature, payload.image),
+      fail: ({ payload }) => queue.fail(payload.jobId, payload.leaseToken, payload.reason),
       apiKey: Effect.fn(function* ({ payload }) {
         yield* verifyFresh(payload, Signing.apiKeyMessage)
         return yield* accounts.issueNodeApiKey(payload.nodeId)
@@ -184,19 +206,26 @@ export const ApiRoutes = HttpApiBuilder.layer(MeshApi, {
   Layer.provide(AuthorizationLive)
 )
 
-// Puts jobs whose lease ran out back in the queue, for as long as the
-// coordinator runs.
+// For as long as the coordinator runs: puts jobs whose lease ran out back in
+// the queue, fails queued jobs that expired, and deletes old images.
 export const Sweeper = Layer.effectDiscard(
   Effect.gen(function* () {
     const queue = yield* JobQueue
     const settings = yield* QueueSettings
-    yield* queue.requeueExpired.pipe(
-      Effect.tap(({ failed, requeued }) =>
-        failed + requeued > 0
-          ? Effect.logInfo(`leases expired: ${requeued} job(s) requeued, ${failed} failed`)
+    yield* queue.sweep.pipe(
+      Effect.tap(({ expired, failed, requeued }) =>
+        failed + requeued > 0 || expired > 0
+          ? Effect.logInfo(
+              `leases expired: ${requeued} job(s) requeued, ${failed} failed; ${expired} queued job(s) expired`
+            )
           : Effect.void
       ),
       Effect.repeat(Schedule.spaced(settings.sweepInterval)),
+      Effect.forkScoped
+    )
+    yield* queue.purgeImages.pipe(
+      Effect.tap((purged) => (purged > 0 ? Effect.logInfo(`deleted ${purged} old image(s)`) : Effect.void)),
+      Effect.repeat(Schedule.spaced(Duration.minutes(1))),
       Effect.forkScoped
     )
   })

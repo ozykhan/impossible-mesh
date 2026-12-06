@@ -1,11 +1,11 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { type Assignment, Signing } from "@impossible-mesh/protocol"
-import { Clock, Console, Duration, Effect, Layer, Schedule } from "effect"
-import { Command } from "effect/cli"
+import { Clock, Console, Duration, Effect, FileSystem, Layer, Schedule } from "effect"
+import { Argument, Command, Flag } from "effect/cli"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
-import { capabilities, runTask } from "./Tasks.ts"
+import { Tasks } from "./Tasks.ts"
 
 // How long the coordinator may hold a poll open. Kept under 30 seconds so the
 // request sits well inside proxy timeouts.
@@ -14,6 +14,7 @@ const pollWaitSeconds = 25
 const poll = Effect.gen(function* () {
   const coordinator = yield* Coordinator
   const identity = yield* Identity
+  const { capabilities } = yield* Tasks
   const timestamp = yield* Clock.currentTimeMillis
   const signature = yield* Signing.sign(identity.privateKey, Signing.pollMessage(timestamp))
   const { assignment } = yield* coordinator
@@ -22,11 +23,20 @@ const poll = Effect.gen(function* () {
   return assignment
 })
 
+// Try a few times when the coordinator cannot be reached.
+const retryUnreachable = <A, E extends { readonly _tag: string }, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.retry(self, {
+    schedule: Schedule.exponential("500 millis"),
+    times: 3,
+    while: (error) => error._tag === "CoordinatorUnreachable"
+  })
+
 const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignment) {
   const coordinator = yield* Coordinator
   const identity = yield* Identity
+  const tasks = yield* Tasks
   const { jobId, leaseToken } = assignment
-  yield* Effect.logInfo(`job ${jobId} leased`)
+  yield* Effect.logInfo(`job ${jobId} leased: ${assignment.input.task}`)
 
   // Keep the lease alive while the task runs. A heartbeat that cannot reach
   // the coordinator is tried again on the next tick. One that comes back with
@@ -39,17 +49,32 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
     Effect.forever
   )
 
-  const output = yield* Effect.raceFirst(runTask(assignment.input), heartbeats)
-
-  const outputHash = yield* Signing.hashOutput(output)
-  const signature = yield* Signing.sign(identity.privateKey, Signing.resultMessage(jobId, outputHash))
-  const { earned } = yield* coordinator.result({ jobId, leaseToken, output, signature }).pipe(
-    Effect.retry({
-      schedule: Schedule.exponential("500 millis"),
-      times: 3,
-      while: (error) => error._tag === "CoordinatorUnreachable"
-    })
+  // A model that fails is reported, so the job fails now instead of when the
+  // lease runs out.
+  const result = yield* Effect.raceFirst(tasks.run(assignment.input), heartbeats).pipe(
+    Effect.catchTag("ModelFailed", (error) =>
+      Effect.logWarning(`job ${jobId} failed: ${error.message}`).pipe(
+        Effect.andThen(coordinator.fail({ jobId, leaseToken, reason: error.message.slice(0, 2_000) })),
+        retryUnreachable,
+        Effect.as(null)
+      )
+    )
   )
+  if (result === null) {
+    return
+  }
+
+  const outputHash = yield* Signing.hashOutput(result.output)
+  const signature = yield* Signing.sign(identity.privateKey, Signing.resultMessage(jobId, outputHash))
+  const { earned } = yield* coordinator
+    .result({
+      jobId,
+      leaseToken,
+      output: result.output,
+      signature,
+      ...(result.image === undefined ? {} : { image: result.image })
+    })
+    .pipe(retryUnreachable)
   yield* Effect.logInfo(`job ${jobId} done, earned ${earned} credits`)
 })
 
@@ -59,7 +84,11 @@ const WorkLoop = Layer.effectDiscard(
   Effect.gen(function* () {
     const step = poll.pipe(
       Effect.flatMap((assignment) => (assignment === null ? Effect.void : runAssignment(assignment))),
-      Effect.catchTag("LeaseLost", (error) => Effect.logWarning(`lost the lease on job ${error.jobId}, dropping it`)),
+      Effect.catchTags({
+        LeaseLost: (error) => Effect.logWarning(`lost the lease on job ${error.jobId}, dropping it`),
+        InvalidOutput: (error) =>
+          Effect.logWarning(`the coordinator refused the result of job ${error.jobId}: ${error.message}`)
+      }),
       Effect.catch((error) =>
         Effect.logWarning(`${error._tag}: ${error.message}`).pipe(Effect.andThen(Effect.sleep("2 seconds")))
       )
@@ -72,9 +101,10 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
   Layer.provideMerge(SecureRandom.layerWebCrypto)
 )
 
-// What every command needs: this node's key and a way to reach the
-// coordinator. Built when a command runs, so `--help` touches nothing.
-const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer).pipe(Layer.provideMerge(CryptoLive))
+// What every command needs: this node's key, a way to reach the coordinator
+// and the tasks it runs. Built when a command runs, so `--help` touches
+// nothing.
+const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer, Tasks.layer).pipe(Layer.provideMerge(CryptoLive))
 
 // `worker`: join the network and serve jobs until stopped.
 const serve = Command.make("worker", {}, () => Layer.launch(WorkLoop.pipe(Layer.provide(NodeLive)))).pipe(
@@ -100,8 +130,36 @@ const apiKey = Command.make(
   }, Effect.provide(NodeLive))
 ).pipe(Command.withDescription("Get an API key for spending the credits this node has earned"))
 
+// `worker try-image <prompt>`: make one image here, without the network, to
+// check that the model runs on this machine. The first run downloads the
+// model's weights, which takes a while.
+const tryImage = Command.make(
+  "try-image",
+  {
+    prompt: Argument.String("prompt"),
+    output: Flag.String("output").pipe(Flag.withDefault("image.png"), Flag.withDescription("Where to save the image")),
+    width: Flag.Int("width").pipe(Flag.withDefault(1024)),
+    height: Flag.Int("height").pipe(Flag.withDefault(1024)),
+    seed: Flag.Int("seed").pipe(Flag.withDefault(42))
+  },
+  Effect.fn(
+    function* ({ height, output, prompt, seed, width }) {
+      const tasks = yield* Tasks
+      const fs = yield* FileSystem.FileSystem
+      const result = yield* tasks.run({ task: "image", prompt, width, height, seed })
+      if (result.image === undefined || result.output.task !== "image") {
+        return yield* Console.error("The task made no image")
+      }
+      yield* fs.writeFile(output, result.image)
+      yield* Console.log(`saved ${output}: ${result.output.image.width}x${result.output.image.height}`)
+      yield* Console.log(`model ${result.output.model}, ${result.output.steps} steps, ${result.output.ms} ms`)
+    },
+    Effect.provide(Tasks.layer.pipe(Layer.provide(CryptoLive)))
+  )
+).pipe(Command.withDescription("Make one image on this machine, to check that the model works"))
+
 serve.pipe(
-  Command.withSubcommands([apiKey]),
+  Command.withSubcommands([apiKey, tryImage]),
   Command.run({ version: "0.0.0" }),
   Effect.provide(BunServices.layer),
   BunRuntime.runMain

@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: the job loop and the credits ledger work, with a stand-in task.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded (see [Repository](#repository)). The real image and search backends, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
+**Status: the job loop, the credits ledger and image jobs work.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it, on what machine, and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded with a reason (see [Repository](#repository)). Workers on Apple Silicon make images with FLUX.2 klein 4B. The search backend, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -54,7 +54,7 @@ These are problems seen in existing decentralized inference networks, and in run
 - On start: report capabilities and run a quick benchmark.
 - Loop: poll, run the job, heartbeat while running, sign the result, submit.
 - Backends:
-  - **image:** a small open text-to-image model running locally (SD Turbo or FLUX.2 Klein class), with a fixed seed so any job can be reproduced.
+  - **image:** a small open text-to-image model running locally (FLUX.2 klein 4B), with a fixed seed so any job can be reproduced.
   - **search:** a web search task that returns a list of results (title, URL, snippet).
 - Untrusted worker code runs in a VM.
 
@@ -103,7 +103,7 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 
 ### What is built
 
-The job loop and the credits ledger, end to end, with an `echo` task standing in for the image and search backends:
+The job loop, the credits ledger and image jobs, end to end. An `echo` task stands in for search, and lets the loop be tried without a model:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
@@ -112,10 +112,14 @@ The job loop and the credits ledger, end to end, with an `echo` task standing in
 | `GET /accounts/me/entries` | a client, with its API key | The account's last 100 ledger entries. |
 | `GET /prices` | anyone | What each kind of job costs, the network's fee and the starter credits. |
 | `POST /jobs` | a client, with its API key | Submit a job. Holds its price, or answers 402 if the account cannot afford it. |
-| `GET /jobs/:id` | a client, with its API key | Read a job: its status, its output, and a receipt with the node that ran it and what it cost. |
+| `GET /jobs/:id` | a client, with its API key | Read a job: its status, its place in the queue or the node working on it, its output, a receipt with the node that ran it and what it cost, or why it failed. |
+| `POST /jobs/:id/cancel` | a client, with its API key | Cancel a job that has not finished. It fails as `cancelled` and is refunded. |
+| `GET /jobs/:id/image` | a client, with its API key | The image of a finished image job: a redirect to a download link that works for 5 minutes. 404 until the job is done. |
+| `GET /network` | anyone | The nodes online in the last minute, what they run, and how many jobs are waiting. |
 | `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. |
 | `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
-| `POST /workers/result` | a worker | Hand in the output, signed. The worker is paid here. |
+| `POST /workers/result` | a worker | Hand in the output, signed, with the image for an image job. The worker is paid here. |
+| `POST /workers/fail` | a worker | Give up on a job the model could not run. It fails as `model_error` at once. |
 | `POST /workers/api-key` | a worker | Get an API key to the account the worker's earnings go to. |
 | `GET /health` | anyone | Liveness check. |
 
@@ -125,9 +129,61 @@ The job loop and the credits ledger, end to end, with an `echo` task standing in
 - **Leases and heartbeats.** A leased job belongs to one worker for 30 seconds, and the worker heartbeats every 10 seconds to keep it. If the heartbeats stop, the lease runs out and the job goes back in the queue. After 3 attempts it is marked failed and its price goes back to the payer.
 - **Receipts.** A finished job carries the node id, when it started and finished, the hash of the output and the node's signature over it, so anyone can check the result against the node's public key. It also says what the job cost and how that was split: `charged` = `paidToNode` + `fee`.
 
+### Submitting a job
+
+`POST /jobs` takes the task and how the network should handle it:
+
+```json
+{
+  "input": { "task": "image", "prompt": "a lighthouse at dusk", "width": 1024, "height": 1024 },
+  "expiresInSeconds": 900,
+  "nodes": ["<node id>"],
+  "clientRef": "my-own-id-42"
+}
+```
+
+Only `input` is required.
+
+- **`expiresInSeconds`:** a job that no node has taken by then fails as `expired` and is refunded, so a job sent while every machine sleeps does not run hours later for nobody. Once a node has it, it runs to the end.
+- **`nodes`:** only these nodes may take the job. Results are not checked yet, so a client that wants to keep its prompts away from strangers, or to trust what it gets back, lists its own nodes.
+- **`clientRef`:** the client's own id for the job. Submitting again with a reference the account has used returns the job made the first time and charges nothing, so a submit that timed out is safe to retry.
+
+A job that fails says why in `error.code`:
+
+| Code | Meaning |
+|---|---|
+| `expired` | No node took it before its expiry. |
+| `cancelled` | The client cancelled it. |
+| `attempts_exhausted` | Three nodes took it and each went quiet. |
+| `model_error` | The node reported that its model failed. |
+| `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes. |
+
+Every failed job is refunded. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
+
+### Image jobs
+
+An image job asks for a prompt at one of the sizes the coordinator accepts. By default those are about one megapixel each: 1024x1024, 896x1152, 1152x896, 768x1344 and 1344x768. Another size is refused with a 400 that lists them. `seed`, `model` and `steps` are optional. When the seed is missing, the coordinator picks one and stores it in the input before the job is queued, so running the same input again makes the same image. A job that names a `model` only goes to nodes that list it.
+
+The finished job's output says what was made, and the image's bytes stay out of it so that polling stays light:
+
+```json
+{
+  "task": "image",
+  "image": { "sha256": "...", "mime": "image/png", "width": 1024, "height": 1024, "bytes": 1534022 },
+  "model": "flux2-klein-4b",
+  "seed": 1612977122,
+  "steps": 4,
+  "ms": 21400
+}
+```
+
+The node signs the hash of this output, and the output holds the image's SHA-256, so the receipt's signature covers the image too. `GET /jobs/:id/image` answers with a redirect to the image in the bucket. Images are deleted 24 hours after the job is done, so a client should copy what it wants to keep.
+
+The worker hands the image to the coordinator inside its signed result, and the coordinator puts it in the bucket. Workers never hold the bucket's keys. Before it accepts a result, the coordinator checks that the image is a PNG, JPEG or WebP of the size that was asked for, that its SHA-256 and size match the output, that it was made with the job's seed, and that it is not blank. The blank check is crude: an image that compresses to less than a byte for every 64 pixels is taken to be a flat colour.
+
 ### Credits
 
-Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, and the network keeps 10% of each price.
+Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, an image costs 50, and the network keeps 10% of each price.
 
 - **The ledger is a list of entries that is only ever added to.** An account's balance is the sum of its entries. The database refuses to change or delete an entry.
 
@@ -145,7 +201,7 @@ Credits are whole numbers. With the default settings a new account starts with 1
 - **A node's earnings are spendable.** Each node has its own account, made the first time it earns. `bun run worker api-key` asks the coordinator for an API key to it, signed with the node's key, and that key submits jobs like any other. Node accounts get no starter credits.
 - **Sign-ups are rationed, because each one gives away credits.** One address (an IPv4 address or an IPv6 /64) can make 5 accounts a day, and everyone together 100. Past that, `POST /accounts` answers `429` with the seconds to wait. The coordinator keeps a hash of each address for a day to count this, and nothing longer.
 
-Not built yet: several nodes paying into one account, the node's hardware on the receipt, and the treasury paying for canaries and re-runs.
+Not built yet: several nodes paying into one account, and the treasury paying for canaries and re-runs.
 
 ### Running it
 
@@ -167,7 +223,7 @@ curl -X POST localhost:8787/accounts
 
 curl -X POST localhost:8787/jobs \
   -H "authorization: Bearer im_..." -H "content-type: application/json" \
-  -d '{"task":"echo","text":"hello","delayMs":5000}'
+  -d '{"input":{"task":"echo","text":"hello","delayMs":5000}}'
 # {"id":"...","status":"queued","price":10,...}
 
 curl localhost:8787/jobs/<id> -H "authorization: Bearer im_..."
@@ -191,6 +247,24 @@ Each call makes a new key and retires the one before it.
 
 To see a job survive a dead worker, start two workers (give the second its own `WORKER_KEY_FILE`), submit a job with a long `delayMs`, and kill the worker that took it. About 30 seconds later the other worker picks the job up and finishes it.
 
+#### Making images on a Mac
+
+The worker makes images with [mflux](https://github.com/filipstrand/mflux), which runs FLUX.2 klein 4B on Apple Silicon. Install it once, with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uv tool install mflux
+```
+
+A worker that finds `mflux-generate-flux2` on its `PATH` offers images as well as echo. Before joining the network, make one image on the machine. The first run downloads the model's weights, about 15 GB, which takes a while:
+
+```sh
+bun run worker try-image "a lighthouse at dusk"
+# saved image.png: 1024x1024
+# model flux2-klein-4b, 4 steps, 21400 ms
+```
+
+On a Mac with 16 GB of memory, `IMAGE_QUANTIZE=8` makes the model smaller and a little faster.
+
 Settings, all environment variables:
 
 | Variable | Used by | Default | What it sets |
@@ -201,9 +275,18 @@ Settings, all environment variables:
 | `FEE_PERCENT` | coordinator | `10` | The share of each job's price the network keeps, rounded down to a whole credit. |
 | `SIGNUPS_PER_ADDRESS_PER_DAY` | coordinator | `5` | How many accounts one address can make in 24 hours. |
 | `SIGNUPS_PER_DAY` | coordinator | `100` | How many accounts can be made in 24 hours in total. |
+| `IMAGE_PRICE` | coordinator | `50` | What an image job costs. |
+| `IMAGE_SIZES` | coordinator | `1024x1024,896x1152,1152x896,768x1344,1344x768` | The image sizes the coordinator accepts. |
+| `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | coordinator | none | The bucket images are kept in. Without them images are kept in Postgres, which is for local development only. |
+| `S3_REGION`, `S3_URL_STYLE` | coordinator | `auto`, `virtual` | The bucket's region, and whether its URLs put the bucket in the host name (`virtual`) or the path (`path`). |
 | `CLIENT_IP_HEADER` | coordinator | none | The request header that holds the caller's address, for when the coordinator runs behind a proxy. Without it, sign-ups are counted by the address of the connection, which behind a proxy is the proxy's own, so every caller counts as one address. Set it only to a header the proxy overwrites, or callers can pick their own address. |
 | `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
 | `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
+| `WORKER_IMAGES` | worker | `auto` | `auto` offers images when mflux is installed, `off` never does. |
+| `IMAGE_MODEL` | worker | `flux2-klein-4b` | The mflux model to run. |
+| `IMAGE_STEPS` | worker | `4` | The steps for a job that does not ask for a number. |
+| `IMAGE_QUANTIZE` | worker | none | Quantize the model to 3, 4, 5, 6 or 8 bits: less memory, a little faster, a little worse. |
+| `WORKER_DEVICE` | worker | the CPU and memory | The machine as shown on receipts, such as `Apple M2 Pro, 32 GB`. |
 
 ### Deployment
 
@@ -221,6 +304,8 @@ The project has two services:
 | `Postgres` | Railway's Postgres 18, with its own volume. | Defaults. The coordinator reaches it over Railway's private network. |
 
 Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step.
+
+Images go in a Railway bucket in the same project. The coordinator reads it through variables that point at the bucket's own: `S3_BUCKET=${{images.BUCKET}}`, `S3_ENDPOINT=${{images.ENDPOINT}}`, `S3_REGION=${{images.REGION}}`, `S3_ACCESS_KEY_ID=${{images.ACCESS_KEY_ID}}` and `S3_SECRET_ACCESS_KEY=${{images.SECRET_ACCESS_KEY}}`, for a bucket named `images`. Until they are set, the coordinator keeps images in Postgres and says so in its log. Railway buckets have no rules for deleting old files, so the coordinator deletes each image itself 24 hours after its job is done.
 
 To join the network with a worker, on any machine with Bun:
 
@@ -251,14 +336,13 @@ Effect 4 differs a lot from Effect 3. Its current guide ships inside the package
 - **Stack:** TypeScript with Effect, and Bun for everything else.
 - **Hosting:** the coordinator runs on Railway. Workers run on ordinary machines, starting with two Macs.
 - **Storage:** Postgres for the queue and the ledger. Images go in Railway buckets.
+- **Image model:** FLUX.2 klein 4B (Apache 2.0, 4 steps). The worker runs mflux's command line for each job, so the model runs in Python while the worker stays in TypeScript.
 - **Transport:** HTTP long-polling between workers and the coordinator.
 - **Auth:** an API key for submitting jobs and reading them back. Workers need no account and no approval, only their own keypair.
 - **Credits:** whole numbers in an append-only ledger in Postgres. The payer is charged up front, and the node is paid on delivery, less the network's fee.
 
 ## Open decisions
 
-- **Image runtime:** how the TypeScript worker drives the image model, which likely needs Python.
 - **Search source:** a search API, a free source, or an LLM with a search tool.
-- **Image model:** SD Turbo or a FLUX.2 Klein class model, depending on what runs well on the worker machines.
 - **Client:** an OpenAI-compatible image endpoint so existing apps can point at the network, or a custom API only.
 - **Topology:** one coordinator for v0, and what a more decentralized version would look like later.
