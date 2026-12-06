@@ -88,6 +88,8 @@ export type RecentJob = typeof RecentJob.Type
 export const CreditsSummary = Schema.Struct({
   // Starter credits handed to new accounts.
   issued: Schema.Int,
+  // Credits the operator gave client accounts.
+  granted: Schema.Int,
   // Held now for jobs that are queued or running.
   held: Schema.Int,
   // Earned by nodes for jobs they delivered.
@@ -101,6 +103,10 @@ export const CreditsSummary = Schema.Struct({
   // What all user accounts hold together, and how many there are.
   userBalances: Schema.Int,
   users: Schema.Int,
+  // What all client accounts hold together, and how many there are. A
+  // client is an app the operator set up, such as dream-study's Darkroom.
+  clientBalances: Schema.Int,
+  clients: Schema.Int,
   // What all node accounts hold together.
   nodeBalances: Schema.Int,
   // The network's own account: fees in, canaries out. It may go below zero.

@@ -59,7 +59,7 @@ These are problems seen in existing decentralized inference networks, and in run
 - Untrusted worker code runs in a VM.
 
 ### Credits ledger
-- Append-only entries: faucet, hold, earn, fee, refund, slash. A balance is the sum of the entries.
+- Append-only entries: faucet, grant, hold, earn, fee, refund, slash. A balance is the sum of the entries.
 - A user pays when submitting a job. The node gets most of the price when it delivers, and the treasury keeps a fee.
 - The treasury pays for canaries and re-runs, so honest nodes earn from checks too.
 - A node's account is spendable like any other account: what it earns buys inference on the network.
@@ -163,6 +163,26 @@ A job that fails says why in `error.code`:
 | `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes, or there are more search results than asked for. |
 
 Every failed job is refunded. A job can also be `done` and still refunded: when a re-run shows its result was wrong, `verification` turns `failed`, `refunded` turns true and the payer gets the price back. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
+
+### Client accounts
+
+A client is an app that sends jobs for its own users, such as dream-study's Darkroom. Instead of signing up, it is set up by the operator in the coordinator's `CLIENT_ACCOUNTS` setting, with as many credits as the operator wants to give it:
+
+```sh
+bun run client-key darkroom 1000000000
+# API key, for the client only:  im_...
+# Entry for CLIENT_ACCOUNTS:     darkroom:<sha256 of the key>:1000000000
+```
+
+The key goes in the client's own settings and nowhere else. The coordinator only gets the entry, which holds the key's SHA-256, so the coordinator's settings never hold a key that works. Several clients are separated by commas.
+
+On every start the coordinator makes the accounts match the setting:
+
+- A listed client has an account, named after it, that its key opens. A new key in the entry replaces the old one, which stops working.
+- The last number is all the credits the client is granted over its life. When it is more than the client has been granted so far, the difference is added as one `grant` entry. Raising it later tops the client up. Lowering it takes nothing back, since the ledger is only ever added to.
+- A client taken out of the setting keeps its account and its credits, but its key stops working. Listing it again brings it back.
+
+Granted credits are new credits, like starter credits, and are spent like any other. A client's job is held, paid to the node and split with the treasury exactly as anyone else's, so a client with a large grant costs the nodes nothing. The dashboard shows what was granted apart from starter credits, and what clients hold apart from users.
 
 ### Image jobs
 
@@ -377,6 +397,7 @@ Settings, all environment variables:
 | `SLASH_CREDITS` | coordinator | `100` | What a node loses for each failed check. |
 | `IMAGE_MATCH_BITS` | coordinator | `16` | How many of the 64 bits of two images' perceptual hashes may differ for them to agree. |
 | `SEARCH_MATCH_PERCENT` | coordinator | `50` | How much of the shorter list of search results must be in the other for them to agree. |
+| `CLIENT_ACCOUNTS` | coordinator | none | The [client accounts](#client-accounts) and the credits granted to each, as `NAME:KEY_SHA256:GRANT`, separated by commas. `bun run client-key <name> <credits>` makes a key and its entry. |
 | `CLIENT_IP_HEADER` | coordinator | none | The request header that holds the caller's address, for when the coordinator runs behind a proxy. Without it, sign-ups are counted by the address of the connection, which behind a proxy is the proxy's own, so every caller counts as one address. Set it only to a header the proxy overwrites, or callers can pick their own address. |
 | `COORDINATOR_URL` | worker | the saved address | The coordinator to connect to. Wins over the saved address and skips the question for it. Without either, `http://localhost:8787`. |
 | `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its node secret. The coordinator's address is saved beside it, in `coordinator-url`. |

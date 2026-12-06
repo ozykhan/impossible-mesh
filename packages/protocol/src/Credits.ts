@@ -7,12 +7,13 @@ export type Credits = typeof Credits.Type
 
 // Why a balance changed:
 //   faucet  starter credits for a new account
+//   grant   credits the operator gives a client account (see CLIENT_ACCOUNTS)
 //   hold    the price of a job, taken from the payer when the job is submitted
 //   earn    the node's share of a job it delivered
 //   fee     the network's share of a delivered job, kept by the treasury
 //   refund  the price of a failed job, returned to the payer
 //   slash   a penalty for a failed check (not used yet)
-export const LedgerEntryKind = Schema.Literals(["faucet", "hold", "earn", "fee", "refund", "slash"])
+export const LedgerEntryKind = Schema.Literals(["faucet", "grant", "hold", "earn", "fee", "refund", "slash"])
 export type LedgerEntryKind = typeof LedgerEntryKind.Type
 
 // One line of the ledger. Entries are only ever added, never changed or

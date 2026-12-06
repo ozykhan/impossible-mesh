@@ -635,6 +635,7 @@ const renderCredits = (report: Report) => {
       "dl",
       { class: "figures" },
       figure("Given to new accounts", credits.issued),
+      figure("Granted to clients", credits.granted),
       figure("Held for jobs in flight", credits.held),
       figure("Paid to nodes", credits.paidToNodes),
       figure("Kept as fees", credits.fees),
@@ -644,7 +645,11 @@ const renderCredits = (report: Report) => {
     el(
       "p",
       { class: "facts" },
-      `${plural(credits.users, "user account holds", "user accounts hold")} ${count(credits.userBalances)}, nodes hold ${count(credits.nodeBalances)}, and the treasury holds ${count(credits.treasury)} (fees in, canaries out). `,
+      `${plural(credits.users, "user account holds", "user accounts hold")} ${count(credits.userBalances)}, ` +
+        (credits.clients > 0
+          ? `${plural(credits.clients, "client app holds", "client apps hold")} ${count(credits.clientBalances)}, `
+          : "") +
+        `nodes hold ${count(credits.nodeBalances)}, and the treasury holds ${count(credits.treasury)} (fees in, canaries out). `,
       `Prices: ${report.prices.tasks.map(({ task, price }) => `${task} ${count(price)}`).join(", ")}. New accounts start with ${count(report.prices.starterCredits)}.`
     )
   )

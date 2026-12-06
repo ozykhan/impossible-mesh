@@ -2,13 +2,18 @@ import { BunHttpServer, BunRuntime } from "@effect/platform-bun"
 import { Config, Duration, Layer } from "effect"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { HttpRouter } from "effect/http"
-import { Accounts } from "./Accounts.ts"
+import { Accounts, ClientAccountsProvisioned } from "./Accounts.ts"
 import { DashboardRoutes } from "./Dashboard.ts"
 import { ApiRoutes, Sweeper } from "./Http.ts"
 import { ImageStore } from "./ImageStore.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
-import { ImageSettingsFromEnv, LedgerSettingsFromEnv, VerificationSettingsFromEnv } from "./Settings.ts"
+import {
+  ClientAccountsFromEnv,
+  ImageSettingsFromEnv,
+  LedgerSettingsFromEnv,
+  VerificationSettingsFromEnv
+} from "./Settings.ts"
 import { SqlLive } from "./Sql.ts"
 import { Status } from "./Status.ts"
 import { Verification } from "./Verification.ts"
@@ -29,8 +34,10 @@ const ServicesLive = Status.layer.pipe(
   Layer.provideMerge(CryptoLive)
 )
 
-// The API, and the status dashboard at the root.
+// The API, and the status dashboard at the root. The client accounts are set
+// up first, so a client's key works from the first request.
 const HttpServerLayer = HttpRouter.serve(Layer.mergeAll(ApiRoutes, DashboardRoutes)).pipe(
+  Layer.provide(ClientAccountsProvisioned),
   Layer.provide(
     BunHttpServer.layerConfig({
       hostname: Config.String("HOST").pipe(Config.withDefault("0.0.0.0")),
@@ -47,6 +54,6 @@ const HttpServerLayer = HttpRouter.serve(Layer.mergeAll(ApiRoutes, DashboardRout
 Layer.launch(
   Layer.mergeAll(HttpServerLayer, Sweeper).pipe(
     Layer.provide(ServicesLive),
-    Layer.provide([LedgerSettingsFromEnv, ImageSettingsFromEnv, VerificationSettingsFromEnv])
+    Layer.provide([LedgerSettingsFromEnv, ImageSettingsFromEnv, VerificationSettingsFromEnv, ClientAccountsFromEnv])
   )
 ).pipe(BunRuntime.runMain)

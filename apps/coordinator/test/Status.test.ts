@@ -34,6 +34,7 @@ test("an empty network reports nothing, with every hour of the last day", () =>
       expect(status.checks).toEqual({ lastDay: { passed: 0, failed: 0, disputed: 0 }, recent: [] })
       expect(status.credits).toEqual({
         issued: 0,
+        granted: 0,
         held: 0,
         paidToNodes: 0,
         fees: 0,
@@ -41,6 +42,8 @@ test("an empty network reports nothing, with every hour of the last day", () =>
         slashed: 0,
         userBalances: 0,
         users: 0,
+        clientBalances: 0,
+        clients: 0,
         nodeBalances: 0,
         treasury: 0
       })
@@ -154,6 +157,7 @@ test("the report shows nodes, jobs, credits and checks, and nothing a client ask
       // Credits: the client's 100, two jobs paid out, two held, one slash.
       expect(status.credits).toEqual({
         issued: 100,
+        granted: 0,
         held: 60,
         paidToNodes: 18,
         fees: 2,
@@ -161,6 +165,8 @@ test("the report shows nodes, jobs, credits and checks, and nothing a client ask
         slashed: 100,
         userBalances: yield* ledger.balance(account.accountId),
         users: 1,
+        clientBalances: 0,
+        clients: 0,
         nodeBalances: 9 - 91,
         treasury: yield* ledger.balance(TREASURY_ACCOUNT_ID)
       })
