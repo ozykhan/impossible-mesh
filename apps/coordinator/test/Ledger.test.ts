@@ -394,3 +394,19 @@ test("the database refuses to pay or refund a job twice", () =>
       expect((yield* add("hold", -10).pipe(Effect.flip))._tag).toBe("SqlError")
     })
   ))
+
+test("an account's entries come newest first, past the ninth", () =>
+  run(
+    Effect.gen(function* () {
+      const { client } = yield* signUp
+      // The starter credits pay for ten jobs, so the account has eleven
+      // entries: ids 10 and 11 sort before 9 if they are compared as text.
+      for (let i = 0; i < 10; i++) yield* client.jobs.submit({ payload: { input: echo(`job ${i}`) } })
+
+      const { entries } = yield* client.accounts.entries()
+      expect(entries).toHaveLength(11)
+      const ids = entries.map((entry) => entry.id)
+      expect(ids).toEqual([...ids].sort((a, b) => b - a))
+      expect(entries.at(-1)?.kind).toBe("faucet")
+    })
+  ))

@@ -5,6 +5,7 @@ import {
   type LeaseLost,
   MeshApi,
   type NodeApiKey,
+  type NodeBanned,
   type NodeApiKeyRequest,
   type PollRequest,
   type PollResponse,
@@ -26,7 +27,7 @@ export class CoordinatorUnreachable extends Schema.TaggedError<CoordinatorUnreac
 export class Coordinator extends Context.Service<
   Coordinator,
   {
-    poll(request: PollRequest): Effect.Effect<PollResponse, InvalidSignature | CoordinatorUnreachable>
+    poll(request: PollRequest): Effect.Effect<PollResponse, InvalidSignature | NodeBanned | CoordinatorUnreachable>
     heartbeat(
       lease: Pick<ResultRequest, "jobId" | "leaseToken">
     ): Effect.Effect<DateTime.Utc, LeaseLost | CoordinatorUnreachable>

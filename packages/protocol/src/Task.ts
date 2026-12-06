@@ -73,6 +73,10 @@ export const ImageOutput = Schema.Struct({
   model: Schema.String,
   seed: Schema.Int,
   steps: Schema.Int,
+  // The bits the model was quantized to, when it was. Two nodes that quantize
+  // differently make slightly different images from the same seed, so checks
+  // report it next to how far apart two images are.
+  quantize: Schema.optional(Schema.Int),
   // How long the model took on the node, without the queue or the upload.
   ms: Schema.Int
 })

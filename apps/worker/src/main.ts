@@ -1,9 +1,10 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { type Assignment, SearchDefaultLimit, Signing } from "@impossible-mesh/protocol"
-import { Clock, Console, Duration, Effect, FileSystem, Layer, Schedule } from "effect"
+import { Clock, Console, Data, Duration, Effect, FileSystem, Layer, Runtime, Schedule } from "effect"
 import { Argument, Command, Flag } from "effect/cli"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { FetchHttpClient } from "effect/http"
+import { CheatTasks } from "./Cheat.ts"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
 import { Tasks } from "./Tasks.ts"
@@ -79,23 +80,31 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
   yield* Effect.logInfo(`job ${jobId} done, earned ${earned} credits`)
 })
 
-// Ask for work, do it, repeat. Nothing here is fatal: a coordinator that is
-// down or a job that goes wrong is logged, and the worker asks again.
-const WorkLoop = Layer.effectDiscard(
-  Effect.gen(function* () {
-    const step = poll.pipe(
-      Effect.flatMap((assignment) => (assignment === null ? Effect.void : runAssignment(assignment))),
-      Effect.catchTags({
-        LeaseLost: (error) => Effect.logWarning(`lost the lease on job ${error.jobId}, dropping it`),
-        InvalidOutput: (error) =>
-          Effect.logWarning(`the coordinator refused the result of job ${error.jobId}: ${error.message}`)
-      }),
-      Effect.catch((error) =>
-        Effect.logWarning(`${error._tag}: ${error.message}`).pipe(Effect.andThen(Effect.sleep("2 seconds")))
-      )
-    )
-    yield* Effect.forkScoped(Effect.forever(step))
-  })
+// The coordinator banned this node's key. The worker says so once and exits
+// with an error, without a stack trace.
+class Banned extends Data.TaggedError("Banned") {
+  override readonly [Runtime.errorReported] = false
+}
+
+// Ask for work, do it, repeat. Almost nothing here is fatal: a coordinator
+// that is down or a job that goes wrong is logged, and the worker asks again.
+// Only a ban stops the worker, since the coordinator will never give this
+// node's key another job.
+const workLoop = poll.pipe(
+  Effect.flatMap((assignment) => (assignment === null ? Effect.void : runAssignment(assignment))),
+  Effect.catchTags({
+    LeaseLost: (error) => Effect.logWarning(`lost the lease on job ${error.jobId}, dropping it`),
+    InvalidOutput: (error) =>
+      Effect.logWarning(`the coordinator refused the result of job ${error.jobId}: ${error.message}`)
+  }),
+  Effect.catchIf(
+    (error) => error._tag !== "NodeBanned",
+    (error) => Effect.logWarning(`${error._tag}: ${error.message}`).pipe(Effect.andThen(Effect.sleep("2 seconds")))
+  ),
+  Effect.forever,
+  Effect.catchTag("NodeBanned", (error) =>
+    Effect.logError(error.message).pipe(Effect.andThen(Effect.fail(new Banned())))
+  )
 )
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
@@ -108,12 +117,22 @@ const TasksLive = Tasks.layer.pipe(Layer.provide(Layer.mergeAll(CryptoLive, Fetc
 // What every command needs: this node's key, a way to reach the coordinator
 // and the tasks it runs. Built when a command runs, so `--help` touches
 // nothing.
-const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer, TasksLive).pipe(Layer.provideMerge(CryptoLive))
+const nodeLive = (tasks: typeof TasksLive) =>
+  Layer.mergeAll(Coordinator.layer, Identity.layer, tasks).pipe(Layer.provideMerge(CryptoLive))
+const NodeLive = nodeLive(TasksLive)
 
-// `worker`: join the network and serve jobs until stopped.
-const serve = Command.make("worker", {}, () => Layer.launch(WorkLoop.pipe(Layer.provide(NodeLive)))).pipe(
-  Command.withDescription("Join the network and serve jobs")
-)
+// `worker`: join the network and serve jobs until stopped. `--cheat` makes it
+// the deliberately bad worker that verification is meant to catch.
+const serve = Command.make(
+  "worker",
+  {
+    cheat: Flag.Boolean("cheat").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Return wrong results on purpose, to watch the network catch and ban this node")
+    )
+  },
+  ({ cheat }) => workLoop.pipe(Effect.provide(nodeLive(cheat ? CheatTasks.pipe(Layer.provide(CryptoLive)) : TasksLive)))
+).pipe(Command.withDescription("Join the network and serve jobs"))
 
 // `worker api-key`: what this node earns goes to its own account. This asks
 // the coordinator for an API key to that account, so the credits can be spent

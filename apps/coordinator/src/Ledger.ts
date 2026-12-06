@@ -57,7 +57,7 @@ export class Ledger extends Context.Service<
           SELECT id::text AS id, kind, amount::text AS amount, job_id, created_at
           FROM ledger_entries
           WHERE account_id = ${accountId}
-          ORDER BY id DESC
+          ORDER BY ledger_entries.id DESC
           LIMIT ${limit}
         `
         return (yield* decodeEntryRows(rows)).map((row): LedgerEntry => ({

@@ -179,5 +179,99 @@ export const migrations = Migrator.fromRecord({
         data bytea NOT NULL
       )
     `
+  }),
+
+  "0004_verification": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    // Where each node stands, and how many checks it has failed. Every node
+    // starts on probation, the ones seen before this migration too.
+    yield* sql`
+      ALTER TABLE nodes
+        ADD COLUMN standing text NOT NULL DEFAULT 'probation'
+          CHECK (standing IN ('probation', 'active', 'quarantined', 'banned')),
+        ADD COLUMN strikes integer NOT NULL DEFAULT 0,
+        ADD COLUMN last_canary_at timestamptz
+    `
+
+    // Canaries: jobs with a known answer. An echo canary knows its answer from
+    // the start. An image canary learns it when two nodes make the same image
+    // from it.
+    yield* sql`
+      CREATE TABLE canaries (
+        id uuid PRIMARY KEY,
+        task text NOT NULL,
+        input jsonb NOT NULL,
+        expected jsonb,
+        created_at timestamptz NOT NULL,
+        confirmed_at timestamptz
+      )
+    `
+    yield* sql`CREATE INDEX canaries_unconfirmed ON canaries (task, created_at) WHERE expected IS NULL`
+
+    // Who a job is for: a client, or the network checking a node. The network
+    // pays for checks from the treasury.
+    yield* sql`
+      ALTER TABLE jobs
+        ADD COLUMN purpose text NOT NULL DEFAULT 'client' CHECK (purpose IN ('client', 'canary', 'rerun')),
+        ADD COLUMN canary_id uuid REFERENCES canaries (id),
+        ADD COLUMN rerun_of uuid REFERENCES jobs (id),
+        ADD COLUMN excluded_nodes jsonb,
+        ADD COLUMN fingerprint jsonb,
+        ADD COLUMN verification text NOT NULL DEFAULT 'unchecked'
+          CHECK (verification IN ('unchecked', 'pending', 'passed', 'failed', 'disputed')),
+        ADD CHECK ((purpose = 'canary') = (canary_id IS NOT NULL)),
+        ADD CHECK ((purpose = 'rerun') = (rerun_of IS NOT NULL))
+    `
+    yield* sql`CREATE INDEX jobs_canary ON jobs (canary_id) WHERE canary_id IS NOT NULL`
+    yield* sql`CREATE INDEX jobs_rerun_of ON jobs (rerun_of) WHERE rerun_of IS NOT NULL`
+    yield* sql`CREATE INDEX jobs_verification_pending ON jobs (purpose) WHERE verification = 'pending'`
+
+    // Every judged result. A job is judged once.
+    yield* sql`
+      CREATE TABLE checks (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        job_id uuid NOT NULL UNIQUE REFERENCES jobs (id),
+        node_id text NOT NULL REFERENCES nodes (id),
+        task text NOT NULL,
+        kind text NOT NULL CHECK (kind IN ('canary', 'rerun')),
+        outcome text NOT NULL CHECK (outcome IN ('passed', 'failed', 'disputed')),
+        detail text NOT NULL,
+        slashed integer NOT NULL CHECK (slashed >= 0),
+        standing text NOT NULL,
+        created_at timestamptz NOT NULL
+      )
+    `
+    yield* sql`CREATE INDEX checks_node ON checks (node_id, id)`
+
+    // A job whose result fails a check is refunded after its node was paid,
+    // so a job may now have both an earn and a refund. That is only allowed
+    // when the node was slashed for the job first. A job that was refunded
+    // because it failed can still never be paid.
+    yield* sql`DROP INDEX ledger_entries_job_outcome`
+    yield* sql`
+      CREATE FUNCTION ledger_entries_one_outcome() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.kind = 'earn' AND EXISTS (
+          SELECT 1 FROM ledger_entries WHERE job_id = NEW.job_id AND kind = 'refund'
+        ) THEN
+          RAISE EXCEPTION 'job % was refunded, so it cannot be paid', NEW.job_id;
+        END IF;
+        IF NEW.kind = 'refund' AND EXISTS (
+          SELECT 1 FROM ledger_entries WHERE job_id = NEW.job_id AND kind = 'earn'
+        ) AND NOT EXISTS (
+          SELECT 1 FROM ledger_entries WHERE job_id = NEW.job_id AND kind = 'slash'
+        ) THEN
+          RAISE EXCEPTION 'job % was paid, so it can only be refunded once its node is slashed', NEW.job_id;
+        END IF;
+        RETURN NEW;
+      END
+      $$
+    `
+    yield* sql`
+      CREATE TRIGGER ledger_entries_one_outcome
+      BEFORE INSERT ON ledger_entries
+      FOR EACH ROW EXECUTE FUNCTION ledger_entries_one_outcome()
+    `
   })
 })
