@@ -6,7 +6,7 @@
   "scripts": {
     "start": "bun src/main.ts",
     "dev": "bun --watch src/main.ts",
-    "typecheck": "effect-tsgo tsc"
+    "typecheck": "effect-tsgo tsc && effect-tsgo tsc -p dashboard"
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.0",

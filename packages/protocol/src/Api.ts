@@ -2,6 +2,7 @@ import { HttpApi, OpenApi } from "effect/http-api"
 import { AccountsApi } from "./Accounts.ts"
 import { ChecksApi } from "./Checks.ts"
 import { JobsApi } from "./Jobs.ts"
+import { StatusApi } from "./Status.ts"
 import { SystemApi } from "./System.ts"
 import { WorkersApi } from "./Workers.ts"
 
@@ -14,4 +15,5 @@ export class MeshApi extends HttpApi.make("impossible-mesh")
   .add(JobsApi)
   .add(WorkersApi)
   .add(ChecksApi)
+  .add(StatusApi)
   .annotateMerge(OpenApi.annotations({ title: "impossible-mesh coordinator API" })) {}

@@ -3,12 +3,14 @@ import { Config, Duration, Layer } from "effect"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { HttpRouter } from "effect/http"
 import { Accounts } from "./Accounts.ts"
+import { DashboardRoutes } from "./Dashboard.ts"
 import { ApiRoutes, Sweeper } from "./Http.ts"
 import { ImageStore } from "./ImageStore.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
 import { ImageSettingsFromEnv, LedgerSettingsFromEnv, VerificationSettingsFromEnv } from "./Settings.ts"
 import { SqlLive } from "./Sql.ts"
+import { Status } from "./Status.ts"
 import { Verification } from "./Verification.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
@@ -16,8 +18,9 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
 )
 
 // Accounts, the ledger, the job queue and its checks, all on the same
-// database, and the images in the bucket.
-const ServicesLive = JobQueue.layer.pipe(
+// database, and the images in the bucket. The status report reads them all.
+const ServicesLive = Status.layer.pipe(
+  Layer.provideMerge(JobQueue.layer),
   Layer.provideMerge(Verification.layer),
   Layer.provideMerge(Accounts.layer),
   Layer.provideMerge(Ledger.layer),
@@ -26,7 +29,8 @@ const ServicesLive = JobQueue.layer.pipe(
   Layer.provideMerge(CryptoLive)
 )
 
-const HttpServerLayer = HttpRouter.serve(ApiRoutes).pipe(
+// The API, and the status dashboard at the root.
+const HttpServerLayer = HttpRouter.serve(Layer.mergeAll(ApiRoutes, DashboardRoutes)).pipe(
   Layer.provide(
     BunHttpServer.layerConfig({
       hostname: Config.String("HOST").pipe(Config.withDefault("0.0.0.0")),

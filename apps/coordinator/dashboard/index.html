@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>impossible-mesh · network status</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='4' cy='4' r='2.5' fill='%23257de0'/%3E%3Ccircle cx='12' cy='5' r='2.5' fill='%23f47230'/%3E%3Ccircle cx='7' cy='12' r='2.5' fill='%2300b894'/%3E%3C/svg%3E"
+    />
+    <style>
+      :root {
+        color-scheme: light;
+        --page: #f9f9f9;
+        --surface: #ffffff;
+        --text: #191919;
+        --text-2: #666666;
+        --grid: #e7e7e7;
+        --axis: #c2c2c2;
+        --border: rgba(11, 11, 11, 0.1);
+        --wash: rgba(11, 11, 11, 0.04);
+        --link: #1b64be;
+        --echo: #257de0;
+        --image: #f47230;
+        --search: #00b894;
+        --good: #0aac23;
+        --warning: #fbb315;
+        --serious: #f18a59;
+        --critical: #dc3c3d;
+        --neutral: #8a8a8a;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          color-scheme: dark;
+          --page: #0b0b0b;
+          --surface: #191919;
+          --text: #efefef;
+          --text-2: #9c9c9c;
+          --grid: #303030;
+          --axis: #474747;
+          --border: rgba(255, 255, 255, 0.1);
+          --wash: rgba(255, 255, 255, 0.05);
+          --link: #6aabf1;
+          --echo: #338ced;
+          --image: #e76624;
+          --search: #00a888;
+          --neutral: #7a7a7a;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--page);
+        color: var(--text);
+        font:
+          14px/1.45 system-ui,
+          -apple-system,
+          "Segoe UI",
+          sans-serif;
+      }
+      a {
+        color: var(--link);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      code,
+      .mono {
+        font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+        font-size: 12.5px;
+      }
+      main {
+        max-width: 1280px;
+        margin: 0 auto;
+        padding: 24px 24px 48px;
+        display: grid;
+        gap: 16px;
+      }
+
+      header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        flex-wrap: wrap;
+      }
+      h1 {
+        font-size: 20px;
+        font-weight: 600;
+        margin: 0;
+      }
+      h1 span {
+        color: var(--text-2);
+        font-weight: 400;
+      }
+      .live {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--text-2);
+        font-size: 13px;
+      }
+      .live .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--neutral);
+      }
+      .live[data-state="live"] .dot {
+        background: var(--good);
+        animation: pulse 2s ease-in-out infinite;
+      }
+      .live[data-state="error"] .dot {
+        background: var(--warning);
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.35;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .live[data-state="live"] .dot {
+          animation: none;
+        }
+      }
+
+      .tiles {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+        gap: 16px;
+      }
+      .tile,
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+      }
+      .tile {
+        padding: 14px 16px;
+      }
+      .tile .label {
+        color: var(--text-2);
+        font-size: 13px;
+      }
+      .tile .value {
+        font-size: 28px;
+        font-weight: 600;
+        line-height: 1.25;
+        margin-top: 2px;
+      }
+      .tile .note {
+        color: var(--text-2);
+        font-size: 13px;
+        margin-top: 2px;
+      }
+
+      .row {
+        display: grid;
+        grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+        gap: 16px;
+      }
+      .row.even {
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      }
+      @media (max-width: 960px) {
+        .row,
+        .row.even {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      .card {
+        padding: 16px;
+        min-width: 0;
+      }
+      .card > h2 {
+        font-size: 15px;
+        font-weight: 600;
+        margin: 0;
+      }
+      .card > .sub {
+        color: var(--text-2);
+        font-size: 13px;
+        margin: 2px 0 12px;
+      }
+      .empty {
+        color: var(--text-2);
+        padding: 12px 0 4px;
+      }
+      .stale {
+        opacity: 0.6;
+        transition: opacity 0.2s;
+      }
+
+      .scroll {
+        overflow-x: auto;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      th {
+        text-align: left;
+        font-weight: 500;
+        color: var(--text-2);
+        font-size: 12.5px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--axis);
+        white-space: nowrap;
+      }
+      td {
+        padding: 7px 10px;
+        border-bottom: 1px solid var(--grid);
+        vertical-align: top;
+      }
+      tr:last-child td {
+        border-bottom: none;
+      }
+      th:first-child,
+      td:first-child {
+        padding-left: 0;
+      }
+      th:last-child,
+      td:last-child {
+        padding-right: 0;
+      }
+      .num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .nowrap {
+        white-space: nowrap;
+      }
+      .muted {
+        color: var(--text-2);
+      }
+      .detail {
+        color: var(--text-2);
+        min-width: 180px;
+      }
+
+      .swatch {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 3px;
+        margin-right: 6px;
+        vertical-align: -1px;
+      }
+      .status {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        white-space: nowrap;
+      }
+      .status svg {
+        flex: none;
+      }
+
+      .legend {
+        display: flex;
+        gap: 16px;
+        flex-wrap: wrap;
+        color: var(--text-2);
+        font-size: 13px;
+        margin-bottom: 8px;
+      }
+      .chart {
+        position: relative;
+      }
+      .chart svg {
+        display: block;
+        width: 100%;
+        height: auto;
+        overflow: visible;
+      }
+      .chart .tick {
+        fill: var(--text-2);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .chart .gridline {
+        stroke: var(--grid);
+        stroke-width: 1;
+      }
+      .chart .baseline {
+        stroke: var(--axis);
+        stroke-width: 1;
+      }
+      .chart .hit {
+        fill: transparent;
+        outline: none;
+        cursor: default;
+      }
+      .chart .hit:hover,
+      .chart .hit:focus-visible {
+        fill: var(--wash);
+      }
+      .chart .nothing {
+        fill: var(--text-2);
+        font-size: 13px;
+      }
+      .tooltip {
+        position: absolute;
+        pointer-events: none;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+        padding: 8px 10px;
+        font-size: 12.5px;
+        min-width: 140px;
+        z-index: 2;
+      }
+      .tooltip[hidden] {
+        display: none;
+      }
+      .tooltip .title {
+        color: var(--text-2);
+        margin-bottom: 4px;
+      }
+      .tooltip .line {
+        display: grid;
+        grid-template-columns: 12px auto 1fr;
+        align-items: center;
+        gap: 6px;
+      }
+      .tooltip .key {
+        height: 2px;
+        border-radius: 1px;
+      }
+      .tooltip .line strong {
+        font-variant-numeric: tabular-nums;
+      }
+      .tooltip .line span {
+        color: var(--text-2);
+      }
+      details.table-view {
+        margin-top: 8px;
+        color: var(--text-2);
+        font-size: 13px;
+      }
+      details.table-view summary {
+        cursor: pointer;
+      }
+      details.table-view table {
+        margin-top: 8px;
+        color: var(--text);
+      }
+
+      .figures {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+        gap: 12px 16px;
+        margin: 0;
+      }
+      .figures div {
+        border-left: 2px solid var(--grid);
+        padding-left: 10px;
+      }
+      .figures dt {
+        color: var(--text-2);
+        font-size: 13px;
+      }
+      .figures dd {
+        margin: 2px 0 0;
+        font-size: 20px;
+        font-weight: 600;
+      }
+      .facts {
+        color: var(--text-2);
+        font-size: 13px;
+        margin: 14px 0 0;
+      }
+
+      footer {
+        color: var(--text-2);
+        font-size: 13px;
+        display: flex;
+        gap: 6px 16px;
+        flex-wrap: wrap;
+      }
+      .problem {
+        color: var(--text);
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-left: 3px solid var(--warning);
+        border-radius: 8px;
+        padding: 10px 12px;
+      }
+      .problem[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>impossible-mesh <span>network status</span></h1>
+        <div class="live" id="live" data-state="connecting" role="status">
+          <span class="dot"></span><span id="live-text">Connecting…</span>
+        </div>
+      </header>
+      <div class="problem" id="problem" hidden></div>
+      <section class="tiles" id="tiles" aria-label="At a glance"></section>
+      <div class="row">
+        <section class="card" id="activity"></section>
+        <section class="card" id="queue"></section>
+      </div>
+      <section class="card" id="nodes"></section>
+      <div class="row even">
+        <section class="card" id="jobs"></section>
+        <section class="card" id="checks"></section>
+      </div>
+      <section class="card" id="credits"></section>
+      <footer id="footer"></footer>
+    </main>
+    <script type="module" src="/dashboard.js"></script>
+  </body>
+</html>
