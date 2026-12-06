@@ -1,0 +1,27 @@
+{
+  "name": "impossible-mesh",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "bun": ">=1.4"
+  },
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "coordinator": "bun run --cwd apps/coordinator start",
+    "worker": "bun run --cwd apps/worker start",
+    "dev:coordinator": "bun run --cwd apps/coordinator dev",
+    "dev:worker": "bun run --cwd apps/worker dev",
+    "typecheck": "bun run --filter '*' typecheck",
+    "test": "bun test",
+    "verify": "bun fmt --check && bun run typecheck && bun test"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.74.4",
+    "@types/bun": "1.4.5",
+    "typescript": "7.0.2"
+  }
+}

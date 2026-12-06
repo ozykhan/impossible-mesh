@@ -1,0 +1,10 @@
+[run]
+# Run package scripts and their tools with Bun, never Node.
+bun = true
+
+[fmt]
+printWidth = 120
+semi = false
+trailingComma = "none"
+# The README is a hand-written design document.
+ignorePatterns = ["*.md"]

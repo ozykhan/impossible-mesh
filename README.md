@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: design only. No code yet.** This document sets out the general shape. The stack and several design choices are still open (see [Open decisions](#open-decisions)).
+**Status: scaffold only.** The repository is a TypeScript monorepo in which a coordinator and a worker start and reach each other (see [Repository](#repository)). Nothing in the design below is built yet, and several design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -91,9 +91,48 @@ These are problems seen in existing decentralized inference networks, and in run
 - Defence against colluding nodes, or nodes that memorise canaries.
 - Privacy of prompts from the node that runs them.
 
+## Repository
+
+The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https://bun.sh) for everything else: installs, the workspace, the runtime, scripts and tests.
+
+| Path | Package | What it is |
+|---|---|---|
+| `apps/coordinator` | `@impossible-mesh/coordinator` | The coordinator. Serves the HTTP API. |
+| `apps/worker` | `@impossible-mesh/worker` | The worker (node). Connects out to the coordinator. |
+| `packages/protocol` | `@impossible-mesh/protocol` | The API contract and schemas both sides share. The coordinator serves it and the worker derives a typed client from it. |
+
+So far the API has one endpoint, `GET /health`. The worker checks it every 10 seconds, as a stand-in for the poll loop.
+
+### Running it
+
+You need Bun 1.4 or newer, and nothing else. Bun runs the TypeScript sources directly, so there is no build step.
+
+```sh
+bun install
+bun run coordinator   # listens on port 8787, set PORT and HOST to change it
+bun run worker        # in a second terminal, set COORDINATOR_URL to point it elsewhere
+```
+
+`bun run dev:coordinator` and `bun run dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
+
+### Checks
+
+```sh
+bun run verify      # format check, type check and tests
+bun fmt             # Bun's formatter, fixes formatting in place
+bun run typecheck   # TypeScript 7 with the Effect diagnostics
+bun test            # Bun's test runner
+```
+
+`bunfig.toml` holds the formatter settings and makes scripts run their tools under Bun, so Node.js does not need to be installed.
+
+The type check runs `effect-tsgo tsc` and not the built-in `bun check`, because `bun check` ignores TypeScript plugins and would miss the Effect diagnostics, such as an effect that is never run. Linting will use `bun lint` once it reaches a stable release. It is in canary builds only as of Bun 1.4.5, and the code already passes it.
+
+Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `apps/coordinator/node_modules/effect/AGENTS.md` once installed.
+
 ## Open decisions
 
-- **Stack:** TypeScript/Node, Go or Rust for the coordinator and worker. Python is likely needed for the image model either way.
+- **Image runtime:** how the TypeScript worker drives the image model, which likely needs Python.
 - **Transport:** HTTP long-polling or WebSockets between workers and coordinator.
 - **Storage:** SQLite or Postgres for the ledger and queue. Where images are kept.
 - **Search source:** a search API, a free source, or an LLM with a search tool.
