@@ -189,7 +189,8 @@ test("the network lists the nodes online and the jobs waiting", () =>
       expect(empty.nodes).toEqual([])
       expect(empty.queued).toEqual([
         { task: "echo", count: 0 },
-        { task: "image", count: 0 }
+        { task: "image", count: 0 },
+        { task: "search", count: 0 }
       ])
       expect(empty.imageSizes).toHaveLength(2)
 
@@ -217,7 +218,8 @@ test("the network lists the nodes online and the jobs waiting", () =>
       expect(status.nodes.find((node) => node.nodeId === echoer.nodeId)?.busy).toBe(true)
       expect(status.queued).toEqual([
         { task: "echo", count: 1 },
-        { task: "image", count: 0 }
+        { task: "image", count: 0 },
+        { task: "search", count: 0 }
       ])
     })
   ))

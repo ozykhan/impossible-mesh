@@ -56,7 +56,7 @@ export interface LedgerSettings {
 
 const ledgerDefaults: LedgerSettings = {
   starterCredits: 1000,
-  prices: { echo: 10, image: 50 },
+  prices: { echo: 10, image: 50, search: 10 },
   feePercent: 10,
   signUpWindow: Duration.hours(24),
   signUpsPerAddress: 5,
@@ -83,7 +83,8 @@ export const LedgerSettingsFromEnv = Layer.effect(
       ),
       prices: {
         ...ledgerDefaults.prices,
-        image: yield* Config.schema(Credits, "IMAGE_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.image))
+        image: yield* Config.schema(Credits, "IMAGE_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.image)),
+        search: yield* Config.schema(Credits, "SEARCH_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.search))
       },
       feePercent: yield* Config.schema(Percent, "FEE_PERCENT").pipe(Config.withDefault(ledgerDefaults.feePercent)),
       signUpsPerAddress: yield* Config.schema(Count, "SIGNUPS_PER_ADDRESS_PER_DAY").pipe(
