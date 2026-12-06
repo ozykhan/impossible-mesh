@@ -126,7 +126,7 @@ The job loop, the credits ledger, image jobs, search jobs and verification, end 
 | `GET /health` | anyone | Liveness check. |
 
 - **Only clients need an API key.** Submitting a job, reading it back and reading the account take `Authorization: Bearer <api key>`, and an account only sees its own jobs and its own ledger. Everything a worker calls is open.
-- **Anyone can join as a worker.** A worker makes its own Ed25519 keypair on first start and keeps it in `~/.impossible-mesh/worker-key`. The public key is its node id. It signs each poll and each result with that key, so nobody else can act as that node.
+- **Anyone can join as a worker.** A worker makes its own Ed25519 keypair on first start and keeps its secret half, the node secret, in `~/.impossible-mesh/worker-key`. The public key is its node id. It signs each poll and each result with that key, so nobody else can act as that node.
 - **Workers pull, the coordinator never pushes.** A job only goes to a worker that is asking for one at that moment. A machine that is asleep or offline is not asking, so it gets nothing.
 - **Leases and heartbeats.** A leased job belongs to one worker for 30 seconds, and the worker heartbeats every 10 seconds to keep it. If the heartbeats stop, the lease runs out and the job goes back in the queue. After 3 attempts it is marked failed and its price goes back to the payer.
 - **Receipts.** A finished job carries the node id, when it started and finished, the hash of the output and the node's signature over it, so anyone can check the result against the node's public key. It also says what the job cost and how that was split: `charged` = `paidToNode` + `fee`.
@@ -266,6 +266,18 @@ bun run coordinator   # listens on port 8787
 bun run worker        # in a second terminal, or on another machine
 ```
 
+The worker asks two questions each time it starts in a terminal:
+
+```
+? Coordinator address › localhost:8787
+? Node secret (Enter keeps node DC2ysn4g…) ›
+```
+
+- **Coordinator address.** The first time, type the address, such as `localhost:8787` or the [deployed coordinator](#deployment). An address without `http://` or `https://` is taken to be https, except `localhost` and `127.0.0.1`, which are taken to be http. The worker saves it in `coordinator-url`, beside the node secret, and fills it in the next time, so Enter keeps it.
+- **Node secret.** Enter keeps the saved one, or makes a new one the first time. To make another machine the same node, paste the secret from its `~/.impossible-mesh/worker-key`. The secret is never shown as it is typed. When a pasted secret replaces a different one, the old one is kept beside it as `worker-key.<first 8 characters of its node id>.old`, so its node and its credits are not lost by mistake. Both machines then work as one node, with one history and one balance.
+
+Started anywhere else, such as from a script or a service, the worker asks nothing: it uses the saved address and secret, or `http://localhost:8787` and a new secret when nothing is saved. `COORDINATOR_URL` always wins over the saved address and skips its question. `try-image` and `try-search` ask nothing, since they do not use the network.
+
 `bun run dev:coordinator` and `bun run dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
 
 Then sign up and run a job:
@@ -352,8 +364,8 @@ Settings, all environment variables:
 | `IMAGE_MATCH_BITS` | coordinator | `16` | How many of the 64 bits of two images' perceptual hashes may differ for them to agree. |
 | `SEARCH_MATCH_PERCENT` | coordinator | `50` | How much of the shorter list of search results must be in the other for them to agree. |
 | `CLIENT_IP_HEADER` | coordinator | none | The request header that holds the caller's address, for when the coordinator runs behind a proxy. Without it, sign-ups are counted by the address of the connection, which behind a proxy is the proxy's own, so every caller counts as one address. Set it only to a header the proxy overwrites, or callers can pick their own address. |
-| `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
-| `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
+| `COORDINATOR_URL` | worker | the saved address | The coordinator to connect to. Wins over the saved address and skips the question for it. Without either, `http://localhost:8787`. |
+| `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its node secret. The coordinator's address is saved beside it, in `coordinator-url`. |
 | `WORKER_IMAGES` | worker | `auto` | `auto` offers images when mflux is installed, `off` never does. |
 | `IMAGE_MODEL` | worker | `flux2-klein-4b` | The mflux model to run. |
 | `IMAGE_STEPS` | worker | `4` | The steps for a job that does not ask for a number. |
@@ -385,7 +397,8 @@ To join the network with a worker, on any machine with Bun:
 
 ```sh
 bun install
-COORDINATOR_URL=https://coordinator-production-ca211763.up.railway.app bun run worker
+bun run worker
+# ? Coordinator address › coordinator-production-ca211763.up.railway.app
 ```
 
 The worker only makes outbound HTTPS requests, so it works from behind a home router with nothing to open or forward. A machine that sleeps stops asking for jobs and gets none. If it sleeps while holding a job, the job goes to another worker about 30 seconds later.
