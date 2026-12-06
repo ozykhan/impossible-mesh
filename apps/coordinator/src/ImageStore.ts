@@ -85,6 +85,7 @@ export class ImageStore extends Context.Service<
           region: options.region,
           virtualHostedStyle: options.virtualHostedStyle
         })
+        yield* Effect.logInfo(`keeping images in the bucket ${options.bucket} at ${endpoint.origin}`)
         const key = (jobId: JobId) => `images/${jobId}`
         const attempt = <A>(message: string, run: () => Promise<A>) =>
           Effect.tryPromise({ try: run, catch: (cause) => new ImageStoreError({ message, cause }) })
