@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: scaffold only.** The repository is a TypeScript monorepo in which a coordinator and a worker start and reach each other (see [Repository](#repository)). Nothing in the design below is built yet, and several design choices are still open (see [Open decisions](#open-decisions)).
+**Status: the job loop works, with a stand-in task.** A client can submit a job, a worker leases it, heartbeats while it runs and returns a signed result, and a job whose worker goes quiet moves to another worker (see [Repository](#repository)). Credits, the real image and search backends, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -99,9 +99,27 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 |---|---|---|
 | `apps/coordinator` | `@impossible-mesh/coordinator` | The coordinator. Serves the HTTP API. |
 | `apps/worker` | `@impossible-mesh/worker` | The worker (node). Connects out to the coordinator. |
-| `packages/protocol` | `@impossible-mesh/protocol` | The API contract and schemas both sides share. The coordinator serves it and the worker derives a typed client from it. |
+| `packages/protocol` | `@impossible-mesh/protocol` | The API contract, schemas and signing rules both sides share. The coordinator serves it and the worker derives a typed client from it. |
 
-So far the API has one endpoint, `GET /health`. The worker checks it every 10 seconds, as a stand-in for the poll loop.
+### What is built
+
+The job loop, end to end, with an `echo` task standing in for the image and search backends:
+
+| Endpoint | Who calls it | What it does |
+|---|---|---|
+| `POST /accounts` | anyone | Sign up. Returns an account id and an API key, shown once. |
+| `POST /jobs` | a client, with its API key | Submit a job. |
+| `GET /jobs/:id` | a client, with its API key | Read a job: its status, its output, and a receipt naming the node that ran it. |
+| `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. |
+| `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
+| `POST /workers/result` | a worker | Hand in the output, signed. |
+| `GET /health` | anyone | Liveness check. |
+
+- **Only clients need an API key.** Submitting a job and reading it back take `Authorization: Bearer <api key>`, and an account only sees its own jobs. Everything a worker calls is open.
+- **Anyone can join as a worker.** A worker makes its own Ed25519 keypair on first start and keeps it in `~/.impossible-mesh/worker-key`. The public key is its node id. It signs each poll and each result with that key, so nobody else can act as that node.
+- **Workers pull, the coordinator never pushes.** A job only goes to a worker that is asking for one at that moment. A machine that is asleep or offline is not asking, so it gets nothing.
+- **Leases and heartbeats.** A leased job belongs to one worker for 30 seconds, and the worker heartbeats every 10 seconds to keep it. If the heartbeats stop, the lease runs out and the job goes back in the queue. After 3 attempts it is marked failed.
+- **Receipts.** A finished job carries the node id, the hash of the output and the node's signature over it, so anyone can check the result against the node's public key.
 
 ### Running it
 
@@ -109,11 +127,37 @@ You need Bun 1.4 or newer, and nothing else. Bun runs the TypeScript sources dir
 
 ```sh
 bun install
-bun run coordinator   # listens on port 8787, set PORT and HOST to change it
-bun run worker        # in a second terminal, set COORDINATOR_URL to point it elsewhere
+bun run coordinator   # listens on port 8787
+bun run worker        # in a second terminal, or on another machine
 ```
 
 `bun run dev:coordinator` and `bun run dev:worker` do the same and restart on file changes. The coordinator also serves its OpenAPI document at `/openapi.json`.
+
+Then sign up and run a job:
+
+```sh
+curl -X POST localhost:8787/accounts
+# {"accountId":"...","apiKey":"im_..."}
+
+curl -X POST localhost:8787/jobs \
+  -H "authorization: Bearer im_..." -H "content-type: application/json" \
+  -d '{"task":"echo","text":"hello","delayMs":5000}'
+# {"id":"...","status":"queued",...}
+
+curl localhost:8787/jobs/<id> -H "authorization: Bearer im_..."
+# {"status":"done","output":{"task":"echo","text":"hello"},"receipt":{"nodeId":"...",...}}
+```
+
+To see a job survive a dead worker, start two workers (give the second its own `WORKER_KEY_FILE`), submit a job with a long `delayMs`, and kill the worker that took it. About 30 seconds later the other worker picks the job up and finishes it.
+
+Settings, all environment variables:
+
+| Variable | Used by | Default | What it sets |
+|---|---|---|---|
+| `DATABASE_URL` | coordinator | none | The Postgres to use. Without it the coordinator runs an embedded Postgres (PGlite) that keeps its data in `apps/coordinator/.data/`. That is for local development only. |
+| `PORT`, `HOST` | coordinator | `8787`, `0.0.0.0` | Where the coordinator listens. |
+| `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
+| `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
 
 ### Checks
 
@@ -130,13 +174,18 @@ The type check runs `effect-tsgo tsc` and not the built-in `bun check`, because 
 
 Effect 4 differs a lot from Effect 3. Its current guide ships inside the package, at `apps/coordinator/node_modules/effect/AGENTS.md` once installed.
 
+## Decisions made
+
+- **Stack:** TypeScript with Effect, and Bun for everything else.
+- **Hosting:** the coordinator runs on Railway. Workers run on ordinary machines, starting with two Macs.
+- **Storage:** Postgres for the queue and the ledger. Images go in Railway buckets.
+- **Transport:** HTTP long-polling between workers and the coordinator.
+- **Auth:** an API key for submitting jobs and reading them back. Workers need no account and no approval, only their own keypair.
+
 ## Open decisions
 
 - **Image runtime:** how the TypeScript worker drives the image model, which likely needs Python.
-- **Transport:** HTTP long-polling or WebSockets between workers and coordinator.
-- **Storage:** SQLite or Postgres for the ledger and queue. Where images are kept.
 - **Search source:** a search API, a free source, or an LLM with a search tool.
 - **Image model:** SD Turbo or a FLUX.2 Klein class model, depending on what runs well on the worker machines.
-- **Hosting:** where the coordinator runs (for example a small PaaS) and which machines are workers.
 - **Client:** an OpenAI-compatible image endpoint so existing apps can point at the network, or a custom API only.
 - **Topology:** one coordinator for v0, and what a more decentralized version would look like later.
