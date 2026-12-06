@@ -11,12 +11,13 @@ import {
 } from "@impossible-mesh/protocol"
 import { Clock, Duration, Effect, Layer, Option, Redacted, Schedule } from "effect"
 import { Signature } from "effect/crypto"
-import { type HttpServerRequest, HttpServerResponse } from "effect/http"
+import { HttpMiddleware, type HttpServerRequest, HttpServerResponse } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
 import { Accounts } from "./Accounts.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
 import { LedgerSettings, QueueSettings } from "./Settings.ts"
+import { Status } from "./Status.ts"
 import { Verification } from "./Verification.ts"
 
 export const SystemHandlers = HttpApiBuilder.group(
@@ -220,12 +221,25 @@ export const ChecksHandlers = HttpApiBuilder.group(
   })
 )
 
+// The network at a glance, for the status dashboard. Open to anyone. Every
+// open dashboard reads it every few seconds, so these reads are not logged.
+export const StatusHandlers = HttpApiBuilder.group(
+  MeshApi,
+  "status",
+  Effect.fn(function* (handlers) {
+    const status = yield* Status
+    return handlers.handleAll({
+      status: () => HttpMiddleware.withLoggerDisabled(status.report)
+    })
+  })
+)
+
 // Every route the coordinator serves. Add the handler layer of each new API
 // group here.
 export const ApiRoutes = HttpApiBuilder.layer(MeshApi, {
   openapiPath: "/openapi.json"
 }).pipe(
-  Layer.provide([SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers]),
+  Layer.provide([SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers, StatusHandlers]),
   Layer.provide(AuthorizationLive)
 )
 

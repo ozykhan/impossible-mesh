@@ -273,5 +273,14 @@ export const migrations = Migrator.fromRecord({
       BEFORE INSERT ON ledger_entries
       FOR EACH ROW EXECUTE FUNCTION ledger_entries_one_outcome()
     `
+  }),
+
+  "0005_status_dashboard": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    // The status dashboard lists the newest jobs and counts the ones that
+    // finished in the last day.
+    yield* sql`CREATE INDEX jobs_created_at ON jobs (created_at, id)`
+    yield* sql`CREATE INDEX jobs_completed_at ON jobs (completed_at) WHERE completed_at IS NOT NULL`
   })
 })

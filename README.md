@@ -103,7 +103,7 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 
 ### What is built
 
-The job loop, the credits ledger, image jobs, search jobs and verification, end to end. An `echo` task lets the loop be tried without a model or a search engine:
+The job loop, the credits ledger, image jobs, search jobs, verification and a status dashboard, end to end. An `echo` task lets the loop be tried without a model or a search engine:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
@@ -118,6 +118,8 @@ The job loop, the credits ledger, image jobs, search jobs and verification, end 
 | `GET /network` | anyone | The nodes online in the last minute, what they run, where they stand (see [Verification](#how-results-are-checked)), and how many jobs are waiting. |
 | `GET /checks` | anyone | The last 100 checks the network made, newest first: which node, which job, passed, failed or disputed, and why in words. `?nodeId=` narrows it to one node. |
 | `GET /nodes/:id` | anyone | One node's record: its standing, strikes, checks passed and failed, jobs done and its balance. |
+| `GET /status` | anyone | Everything the status dashboard shows, in one read: the 200 nodes seen most recently and whether they are online, jobs by kind and state, jobs finished per hour over the last day, the newest jobs and checks, and credit totals. No job's input or output and no account. |
+| `GET /` | anyone | The [status dashboard](#status-dashboard). |
 | `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. A banned node is answered `403`. |
 | `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
 | `POST /workers/result` | a worker | Hand in the output, signed, with the image for an image job. The worker is paid here. |
@@ -232,7 +234,19 @@ Images are not byte for byte the same across machines: the same model, prompt, s
 
 `bun run worker --cheat` runs a deliberately bad worker. It offers echo, images and search, and returns wrong results for all of them: echo reversed, images of noise with a real hash, and search results that all point at `example.com`. Its results are signed properly, so only checking the results can catch it. Start one beside honest workers and watch `GET /checks`: it starts on probation, fails its first canary and goes into quarantine, fails a second and is banned, and the worker exits. Its balance at `GET /nodes/<id>` ends below zero. A node on probation gets an image canary only once two honest workers have agreed on one. Until then it gets an echo or search canary, which catches this worker at once.
 
-### Credits
+### Status dashboard
+
+The coordinator's root address is a dashboard of the network, open to anyone like `GET /checks`:
+
+```
+https://coordinator-production-ca211763.up.railway.app/
+```
+
+It shows which nodes are online and where they stand, the queue, the jobs finished each hour over the last day, the newest jobs and checks, and where the credits are. It reads `GET /status` every 5 seconds while the tab is open, and stops while the tab is hidden. The report is worked out at most once every 2 seconds however many dashboards are open, and its reads are left out of the coordinator's log.
+
+The newest jobs show their kind, who they were for (a client, a canary or a re-run), how they went and which node ran them. They never show what a job asked for, what came back, or which account asked.
+
+The page is `apps/coordinator/dashboard/index.html` and its script `apps/coordinator/dashboard/main.ts`, plain TypeScript with no framework. The coordinator builds the script with `Bun.build` when it starts, so there is no build step. If that build fails, the coordinator logs why and keeps serving everything else. The script reads the report's types from `@impossible-mesh/protocol`, so `bun run typecheck` catches a change to `/status` that the page does not follow.
 
 Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, an image 50 and a search 10, and the network keeps 10% of each price.
 

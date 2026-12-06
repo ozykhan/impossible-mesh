@@ -21,6 +21,7 @@ import {
   AuthorizationLive,
   ChecksHandlers,
   JobsHandlers,
+  StatusHandlers,
   SystemHandlers,
   WorkersHandlers
 } from "../src/Http.ts"
@@ -30,6 +31,7 @@ import { JobQueue } from "../src/JobQueue.ts"
 import { Ledger } from "../src/Ledger.ts"
 import { migrations } from "../src/Migrations.ts"
 import { ImageSettings, LedgerSettings, QueueSettings, VerificationSettings } from "../src/Settings.ts"
+import { Status } from "../src/Status.ts"
 import { Verification } from "../src/Verification.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
@@ -79,8 +81,10 @@ export const verificationSettings: VerificationSettings = {
 }
 
 const handlersLive = (verification: VerificationSettings) =>
-  Layer.mergeAll(SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers).pipe(
+  Layer.mergeAll(SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers, StatusHandlers).pipe(
     Layer.provideMerge(AuthorizationLive),
+    // The status report is worked out afresh on every read.
+    Layer.provideMerge(Status.make(Duration.zero)),
     Layer.provideMerge(JobQueue.layer),
     Layer.provideMerge(Verification.layer),
     Layer.provideMerge(Accounts.layer),
@@ -120,7 +124,7 @@ export const makeHarness = (verification: Partial<VerificationSettings> = {}) =>
 
 // A typed client wired straight to the handlers, with the same request
 // encoding, routing and response decoding as a real server.
-const makeClient = HttpApiTest.groups(MeshApi, ["system", "accounts", "jobs", "workers", "checks"])
+const makeClient = HttpApiTest.groups(MeshApi, ["system", "accounts", "jobs", "workers", "checks", "status"])
 
 // Sends `apiKey` as the bearer token on every request that needs one.
 const withApiKey = (apiKey: string) =>
