@@ -305,7 +305,7 @@ The project has two services:
 
 Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step.
 
-Images go in a Railway bucket in the same project. The coordinator reads it through variables that point at the bucket's own: `S3_BUCKET=${{images.BUCKET}}`, `S3_ENDPOINT=${{images.ENDPOINT}}`, `S3_REGION=${{images.REGION}}`, `S3_ACCESS_KEY_ID=${{images.ACCESS_KEY_ID}}` and `S3_SECRET_ACCESS_KEY=${{images.SECRET_ACCESS_KEY}}`, for a bucket named `images`. Until they are set, the coordinator keeps images in Postgres and says so in its log. Railway buckets have no rules for deleting old files, so the coordinator deletes each image itself 24 hours after its job is done.
+Images go in the project's Railway bucket `images`, in Amsterdam. The `coordinator` service reads it through variables that point at the bucket's own: `S3_BUCKET=${{images.BUCKET}}`, `S3_ENDPOINT=${{images.ENDPOINT}}`, `S3_REGION=${{images.REGION}}`, `S3_ACCESS_KEY_ID=${{images.ACCESS_KEY_ID}}` and `S3_SECRET_ACCESS_KEY=${{images.SECRET_ACCESS_KEY}}`. On start the coordinator logs which bucket it uses, or warns that it is keeping images in Postgres when those variables are missing. Railway buckets have no rules for deleting old files, so the coordinator deletes each image itself 24 hours after its job is done.
 
 To join the network with a worker, on any machine with Bun:
 
