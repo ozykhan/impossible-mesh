@@ -159,6 +159,32 @@ Settings, all environment variables:
 | `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
 | `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
 
+### Deployment
+
+The coordinator runs on [Railway](https://railway.com), in the project `impossible-mesh`, at:
+
+```
+https://coordinator-production-ca211763.up.railway.app
+```
+
+The project has two services:
+
+| Service | What it is | Settings |
+|---|---|---|
+| `coordinator` | This repository, branch `main`. Railway rebuilds and redeploys it on every push to `main`. | Start command `bun run coordinator`, health check path `/health`, variable `DATABASE_URL` set to `${{Postgres.DATABASE_URL}}`. Railway provides `PORT`. |
+| `Postgres` | Railway's Postgres 18, with its own volume. | Defaults. The coordinator reaches it over Railway's private network. |
+
+Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step.
+
+To join the network with a worker, on any machine with Bun:
+
+```sh
+bun install
+COORDINATOR_URL=https://coordinator-production-ca211763.up.railway.app bun run worker
+```
+
+The worker only makes outbound HTTPS requests, so it works from behind a home router with nothing to open or forward. A machine that sleeps stops asking for jobs and gets none. If it sleeps while holding a job, the job goes to another worker about 30 seconds later.
+
 ### Checks
 
 ```sh
