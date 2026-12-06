@@ -7,16 +7,18 @@ import { ApiRoutes, Sweeper } from "./Http.ts"
 import { ImageStore } from "./ImageStore.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
-import { ImageSettingsFromEnv, LedgerSettingsFromEnv } from "./Settings.ts"
+import { ImageSettingsFromEnv, LedgerSettingsFromEnv, VerificationSettingsFromEnv } from "./Settings.ts"
 import { SqlLive } from "./Sql.ts"
+import { Verification } from "./Verification.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
   Layer.provideMerge(SecureRandom.layerWebCrypto)
 )
 
-// Accounts, the ledger and the job queue, all on the same database, and the
-// images in the bucket.
+// Accounts, the ledger, the job queue and its checks, all on the same
+// database, and the images in the bucket.
 const ServicesLive = JobQueue.layer.pipe(
+  Layer.provideMerge(Verification.layer),
   Layer.provideMerge(Accounts.layer),
   Layer.provideMerge(Ledger.layer),
   Layer.provideMerge(ImageStore.fromEnv),
@@ -41,6 +43,6 @@ const HttpServerLayer = HttpRouter.serve(ApiRoutes).pipe(
 Layer.launch(
   Layer.mergeAll(HttpServerLayer, Sweeper).pipe(
     Layer.provide(ServicesLive),
-    Layer.provide([LedgerSettingsFromEnv, ImageSettingsFromEnv])
+    Layer.provide([LedgerSettingsFromEnv, ImageSettingsFromEnv, VerificationSettingsFromEnv])
   )
 ).pipe(BunRuntime.runMain)

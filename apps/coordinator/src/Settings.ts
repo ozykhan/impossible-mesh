@@ -155,3 +155,75 @@ export const ImageSettingsFromEnv = Layer.effect(
     }
   })
 )
+
+export interface VerificationSettings {
+  // The share of client jobs, in percent, that another node runs again to
+  // check the result.
+  readonly rerunPercent: number
+  // How many times a job may be run again when the results disagree. Two
+  // means the original, a re-run and one more to break a tie.
+  readonly maxReruns: number
+  // What a node loses for each check it fails.
+  readonly slashCredits: number
+  // A node is banned when it has failed this many checks.
+  readonly strikesToBan: number
+  // How often an active node gets a canary.
+  readonly canaryEvery: Duration.Duration
+  // A canary or a re-run that no node takes in this time is dropped.
+  readonly checkExpiry: Duration.Duration
+  // How many of the 64 bits of their perceptual hashes two images may differ
+  // in and still count as the same picture.
+  readonly imageMatchBits: number
+  // The share of the shorter of two search result lists, in percent, that the
+  // other must also hold for the two to count as the same search.
+  readonly searchMatchPercent: number
+}
+
+const verificationDefaults: VerificationSettings = {
+  rerunPercent: 10,
+  maxReruns: 2,
+  slashCredits: 100,
+  strikesToBan: 2,
+  canaryEvery: Duration.hours(1),
+  checkExpiry: Duration.hours(1),
+  imageMatchBits: 16,
+  searchMatchPercent: 50
+}
+
+export const VerificationSettings = Context.Reference<VerificationSettings>(
+  "@impossible-mesh/coordinator/VerificationSettings",
+  { defaultValue: () => verificationDefaults }
+)
+
+// A slash of nothing would let a job be refunded after its node was paid
+// without costing the node anything, which the ledger refuses.
+const PositiveCredits = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
+const Bits = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 64 }))
+const Minutes = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1))
+
+// The verification settings an operator can change, read from the environment.
+export const VerificationSettingsFromEnv = Layer.effect(
+  VerificationSettings,
+  Effect.gen(function* () {
+    const canaryMinutes = yield* Config.option(Config.schema(Minutes, "CANARY_EVERY_MINUTES"))
+    return {
+      ...verificationDefaults,
+      rerunPercent: yield* Config.schema(Percent, "RERUN_PERCENT").pipe(
+        Config.withDefault(verificationDefaults.rerunPercent)
+      ),
+      slashCredits: yield* Config.schema(PositiveCredits, "SLASH_CREDITS").pipe(
+        Config.withDefault(verificationDefaults.slashCredits)
+      ),
+      canaryEvery: Option.match(canaryMinutes, {
+        onNone: () => verificationDefaults.canaryEvery,
+        onSome: (minutes) => Duration.minutes(minutes)
+      }),
+      imageMatchBits: yield* Config.schema(Bits, "IMAGE_MATCH_BITS").pipe(
+        Config.withDefault(verificationDefaults.imageMatchBits)
+      ),
+      searchMatchPercent: yield* Config.schema(Percent, "SEARCH_MATCH_PERCENT").pipe(
+        Config.withDefault(verificationDefaults.searchMatchPercent)
+      )
+    }
+  })
+)

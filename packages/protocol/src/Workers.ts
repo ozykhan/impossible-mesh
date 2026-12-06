@@ -10,6 +10,14 @@ export class InvalidSignature extends Schema.TaggedError<InvalidSignature>()(
   { httpApiStatus: 401 }
 ) {}
 
+// The node failed two checks and gets no more jobs. Its key is spent: a new
+// key starts over on probation.
+export class NodeBanned extends Schema.TaggedError<NodeBanned>()(
+  "NodeBanned",
+  { message: Schema.String },
+  { httpApiStatus: 403 }
+) {}
+
 // The lease is gone: it expired and the job went back in the queue, or the job
 // is already finished. The worker should drop the job.
 export class LeaseLost extends Schema.TaggedError<LeaseLost>()("LeaseLost", { jobId: JobId }, { httpApiStatus: 409 }) {}
@@ -114,7 +122,7 @@ export class WorkersApi extends HttpApiGroup.make("workers")
     HttpApiEndpoint.post("poll", "/poll", {
       payload: PollRequest,
       success: PollResponse,
-      error: InvalidSignature
+      error: [InvalidSignature, NodeBanned]
     }),
     HttpApiEndpoint.post("heartbeat", "/heartbeat", {
       payload: HeartbeatRequest,

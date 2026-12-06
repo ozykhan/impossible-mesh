@@ -1,5 +1,6 @@
 import { Schema } from "effect"
 import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
+import { NodeStanding } from "./Checks.ts"
 import { Credits } from "./Credits.ts"
 import { NodeId } from "./Ids.ts"
 import { ImageSize, ModelInfo, TaskKind } from "./Task.ts"
@@ -29,7 +30,9 @@ export const NetworkNode = Schema.Struct({
   device: Schema.NullOr(Schema.String),
   lastSeenAt: Schema.DateTimeUtc,
   // True while the node holds a job.
-  busy: Schema.Boolean
+  busy: Schema.Boolean,
+  // Only an active node gets jobs from clients. See /nodes/:id for its record.
+  standing: NodeStanding
 })
 export type NetworkNode = typeof NetworkNode.Type
 

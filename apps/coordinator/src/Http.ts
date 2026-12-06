@@ -3,6 +3,7 @@ import {
   CurrentAccount,
   InvalidSignature,
   MeshApi,
+  NodeBanned,
   type NodeId,
   Signing,
   TaskKind,
@@ -16,6 +17,7 @@ import { Accounts } from "./Accounts.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
 import { LedgerSettings, QueueSettings } from "./Settings.ts"
+import { Verification } from "./Verification.ts"
 
 export const SystemHandlers = HttpApiBuilder.group(
   MeshApi,
@@ -134,6 +136,7 @@ export const WorkersHandlers = HttpApiBuilder.group(
   Effect.fn(function* (handlers) {
     const queue = yield* JobQueue
     const accounts = yield* Accounts
+    const verification = yield* Verification
     const signer = yield* Signature.Signature
 
     // A request that carries a timestamp signed with the node's key. The
@@ -163,6 +166,12 @@ export const WorkersHandlers = HttpApiBuilder.group(
         yield* verifyFresh(payload, Signing.pollMessage)
 
         yield* queue.seen(payload.nodeId, payload.capabilities)
+        const node = yield* verification.standing(payload.nodeId)
+        if (Option.isSome(node) && node.value.standing === "banned") {
+          return yield* new NodeBanned({
+            message: `This node failed ${node.value.strikes} checks and is banned. Its record is at /nodes/${payload.nodeId}`
+          })
+        }
 
         // Hold the request open until a job turns up or the wait runs out.
         // Handlers are uninterruptible by default, so the wait is marked
@@ -197,20 +206,36 @@ export const WorkersHandlers = HttpApiBuilder.group(
   })
 )
 
+// Every check the network makes, open to anyone.
+export const ChecksHandlers = HttpApiBuilder.group(
+  MeshApi,
+  "checks",
+  Effect.fn(function* (handlers) {
+    const verification = yield* Verification
+    return handlers.handleAll({
+      checks: ({ query }) =>
+        Effect.map(verification.checks(Option.fromUndefinedOr(query.nodeId)), (checks) => ({ checks })),
+      node: ({ params }) => verification.node(params.id)
+    })
+  })
+)
+
 // Every route the coordinator serves. Add the handler layer of each new API
 // group here.
 export const ApiRoutes = HttpApiBuilder.layer(MeshApi, {
   openapiPath: "/openapi.json"
 }).pipe(
-  Layer.provide([SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers]),
+  Layer.provide([SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers]),
   Layer.provide(AuthorizationLive)
 )
 
 // For as long as the coordinator runs: puts jobs whose lease ran out back in
-// the queue, fails queued jobs that expired, and deletes old images.
+// the queue, fails queued jobs that expired, settles checks that stalled, and
+// deletes old images.
 export const Sweeper = Layer.effectDiscard(
   Effect.gen(function* () {
     const queue = yield* JobQueue
+    const verification = yield* Verification
     const settings = yield* QueueSettings
     yield* queue.sweep.pipe(
       Effect.tap(({ expired, failed, requeued }) =>
@@ -223,6 +248,7 @@ export const Sweeper = Layer.effectDiscard(
       Effect.repeat(Schedule.spaced(settings.sweepInterval)),
       Effect.forkScoped
     )
+    yield* verification.sweep.pipe(Effect.repeat(Schedule.spaced(settings.sweepInterval)), Effect.forkScoped)
     yield* queue.purgeImages.pipe(
       Effect.tap((purged) => (purged > 0 ? Effect.logInfo(`deleted ${purged} old image(s)`) : Effect.void)),
       Effect.repeat(Schedule.spaced(Duration.minutes(1))),

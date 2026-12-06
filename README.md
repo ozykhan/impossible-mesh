@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: the job loop, the credits ledger, image jobs and search jobs work.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it, on what machine, and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded with a reason (see [Repository](#repository)). Workers on Apple Silicon make images with FLUX.2 klein 4B, and any worker searches the web through DuckDuckGo. Verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
+**Status: the job loop, the credits ledger, image jobs, search jobs and verification work.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it, on what machine, and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded with a reason (see [Repository](#repository)). Workers on Apple Silicon make images with FLUX.2 klein 4B, and any worker searches the web through DuckDuckGo. The network checks nodes with canary jobs and by re-running a sample of real jobs, and slashes and bans a node that returns wrong results (see [Verification](#how-results-are-checked)). The dashboard is not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -67,13 +67,13 @@ These are problems seen in existing decentralized inference networks, and in run
 ### Verification
 - **Signatures:** every result is signed by the node over the output hash, so anyone can check a receipt against the node's public key.
 - **Sanity checks:** right format, right size, not blank.
-- **Canaries:** jobs with a known answer that look like normal jobs. Search canaries have a fact the results must contain. Image canaries have a fixed prompt and seed, and their reference comes either from the operator or from two independent nodes agreeing.
+- **Canaries:** jobs with a known answer that look like normal jobs. Search canaries have a fact the results must contain. Image canaries have a fixed prompt and seed, and their reference comes from two independent nodes agreeing.
 - **Re-runs:** a share of real jobs is re-run on a different node. Images are compared by perceptual hash and search results by URL overlap. If the two disagree, a third node breaks the tie.
 - **Probation, quarantine, ban:** a new node gets only canaries until one passes. A failed check costs credits and quarantines the node, and a second failure bans it.
 
 ## Job lifecycle
 
-`queued -> leased -> done | failed`, with `leased -> queued` when a lease expires. Verification goes `unchecked | pending -> passed | failed | disputed`.
+`queued -> leased -> done | failed`, with `leased -> queued` when a lease expires. Verification goes `unchecked | pending -> passed | failed | disputed`: a job nobody checks stays `unchecked`, and a job being re-run is `pending` until the re-runs are in.
 
 ## Demo for v0
 
@@ -103,7 +103,7 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 
 ### What is built
 
-The job loop, the credits ledger, image jobs and search jobs, end to end. An `echo` task lets the loop be tried without a model or a search engine:
+The job loop, the credits ledger, image jobs, search jobs and verification, end to end. An `echo` task lets the loop be tried without a model or a search engine:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
@@ -115,8 +115,10 @@ The job loop, the credits ledger, image jobs and search jobs, end to end. An `ec
 | `GET /jobs/:id` | a client, with its API key | Read a job: its status, its place in the queue or the node working on it, its output, a receipt with the node that ran it and what it cost, or why it failed. |
 | `POST /jobs/:id/cancel` | a client, with its API key | Cancel a job that has not finished. It fails as `cancelled` and is refunded. |
 | `GET /jobs/:id/image` | a client, with its API key | The image of a finished image job: a redirect to a download link that works for 5 minutes. 404 until the job is done. |
-| `GET /network` | anyone | The nodes online in the last minute, what they run, and how many jobs are waiting. |
-| `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. |
+| `GET /network` | anyone | The nodes online in the last minute, what they run, where they stand (see [Verification](#how-results-are-checked)), and how many jobs are waiting. |
+| `GET /checks` | anyone | The last 100 checks the network made, newest first: which node, which job, passed, failed or disputed, and why in words. `?nodeId=` narrows it to one node. |
+| `GET /nodes/:id` | anyone | One node's record: its standing, strikes, checks passed and failed, jobs done and its balance. |
+| `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. A banned node is answered `403`. |
 | `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
 | `POST /workers/result` | a worker | Hand in the output, signed, with the image for an image job. The worker is paid here. |
 | `POST /workers/fail` | a worker | Give up on a job the model could not run. It fails as `model_error` at once. |
@@ -145,7 +147,7 @@ The job loop, the credits ledger, image jobs and search jobs, end to end. An `ec
 Only `input` is required.
 
 - **`expiresInSeconds`:** a job that no node has taken by then fails as `expired` and is refunded, so a job sent while every machine sleeps does not run hours later for nobody. Once a node has it, it runs to the end.
-- **`nodes`:** only these nodes may take the job. Results are not checked yet, so a client that wants to keep its prompts away from strangers, or to trust what it gets back, lists its own nodes.
+- **`nodes`:** only these nodes may take the job. The network checks only a sample of results, so a client that wants to keep its prompts away from strangers, or to trust every result it gets back, lists its own nodes. A re-run of such a job also only goes to these nodes.
 - **`clientRef`:** the client's own id for the job. Submitting again with a reference the account has used returns the job made the first time and charges nothing, so a submit that timed out is safe to retry.
 
 A job that fails says why in `error.code`:
@@ -158,7 +160,7 @@ A job that fails says why in `error.code`:
 | `model_error` | The node reported that its model or search engine failed. |
 | `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes, or there are more search results than asked for. |
 
-Every failed job is refunded. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
+Every failed job is refunded. A job can also be `done` and still refunded: when a re-run shows its result was wrong, `verification` turns `failed`, `refunded` turns true and the payer gets the price back. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
 
 ### Image jobs
 
@@ -208,6 +210,28 @@ The node signs the hash of this output, so the receipt's signature covers the re
 
 The worker searches [DuckDuckGo's page without scripts](https://html.duckduckgo.com/html/), which needs no key and no account. It asks for results from the same region on every node (`us-en`), so two nodes running one query find much the same pages, and it leaves at least 2 seconds between its queries. DuckDuckGo shows a bot check to a machine that searches a lot. When that happens, or a search fails in any other way, the job fails as `model_error` and is refunded, and the worker stops offering search for 10 minutes so it does not fail every search job in the queue. DuckDuckGo's terms forbid reselling its results. That is fine for a test network, but it has to change before credits pay out money.
 
+### How results are checked
+
+A node could return noise and still be paid, so the coordinator checks nodes in two ways, and anyone can read what it found at `GET /checks` and `GET /nodes/:id`.
+
+- **Canaries.** A canary is a job the network sets itself, paid for by the treasury. It reaches a node like any other job, with nothing to tell it apart. An echo canary has to come back unchanged, and a search canary asks for something well known, such as `python programming language`, whose results must include the official site (`python.org`). An image canary is one of 8 fixed prompts with a fixed seed and 4 steps. Its right answer is learned, not set: the first two nodes whose images agree become its reference, and every later node that gets the same canary is judged against them. Until two agree, a canary proves nothing about anyone.
+- **Re-runs.** Each finished client job has a 10% chance of being run again on another node, paid for by the treasury, with the same input, model, steps and engine. Once two nodes agree, every result is judged against theirs. If they disagree, a third node breaks the tie, and if no two of three agree the job is `disputed` and nobody is blamed. A re-run that no node takes within an hour expires and another is tried. A job is re-run at most twice, so if neither re-run is taken it ends up `unchecked`. The client's job shows `verification: "pending"` while its re-runs run.
+- **Standing.** A new node is on **probation** and gets only canaries until it passes one. Then it is **active** and gets real jobs, plus a canary about once an hour. A node that fails a check is slashed 100 credits, the payer of the job is refunded, and the node goes into **quarantine**: back to canaries only, and the jobs it holds go to other nodes. Passing a canary makes it active again, but the strike stays. A second failure **bans** it: the coordinator answers its polls with `403` and the worker stops. A check with no conclusive answer, such as a search canary that found nothing at all, counts as `disputed` and costs nobody anything.
+
+How two results are compared depends on the task:
+
+| Task | Results agree when |
+|---|---|
+| `echo` | The text is identical. |
+| `search` | Both came from the same engine, and at least half of the shorter list of URLs is in the other, in any order. Search results drift between machines and minutes, so they never match exactly. |
+| `image` | Their perceptual hashes differ in at most 16 of 64 bits. |
+
+Images are not byte for byte the same across machines: the same model, prompt, seed and steps on two Macs give images that look the same but differ in their pixels, and quantizing the model changes them a little more. So the coordinator does not compare the bytes. When it accepts an image, it shrinks it to 32x32 grey pixels, takes the lowest 8x8 frequencies of its cosine transform, and keeps one bit for each: above the median or not. That hash survives re-encoding, small changes of colour and noise, and changes when the picture does. On synthetic test images, small changes to the same picture moved the hash by up to 16 bits, re-encoding as JPEG moved it by none, a different picture differed in 26 or more, and noise in 28 or more. The 16-bit threshold comes from those test images and should be checked against images from real Macs: the `detail` of each image check in `GET /checks` says how many bits differed.
+
+#### Watching it catch a bad worker
+
+`bun run worker --cheat` runs a deliberately bad worker. It offers echo, images and search, and returns wrong results for all of them: echo reversed, images of noise with a real hash, and search results that all point at `example.com`. Its results are signed properly, so only checking the results can catch it. Start one beside honest workers and watch `GET /checks`: it starts on probation, fails its first canary and goes into quarantine, fails a second and is banned, and the worker exits. Its balance at `GET /nodes/<id>` ends below zero. A node on probation gets an image canary only once two honest workers have agreed on one. Until then it gets an echo or search canary, which catches this worker at once.
+
 ### Credits
 
 Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, an image 50 and a search 10, and the network keeps 10% of each price.
@@ -221,14 +245,16 @@ Credits are whole numbers. With the default settings a new account starts with 1
   | `earn` | + | The node's share, when it delivers the job. |
   | `fee` | + | The network's share of a delivered job, kept by the treasury account. |
   | `refund` | + | The price of a job that failed, returned to the payer. |
-  | `slash` | − | A penalty for a failed check. Not used until verification is built. |
+  | `slash` | − | A penalty taken from a node's account when it fails a check. It can take the balance below zero. |
 
-- **A job's entries always add up to zero.** The payer's `hold` is matched either by the node's `earn` plus the `fee`, or by a `refund`. Each of those is written in the same transaction as the job's change of status, and the database allows one outcome per job, so credits are neither lost nor paid twice. A job that goes back in the queue stays held.
+- **A job's entries add up to zero, unless its node was caught.** The payer's `hold` is matched either by the node's `earn` plus the `fee`, or by a `refund`. Each of those is written in the same transaction as the job's change of status, and the database allows one outcome per job, so credits are neither lost nor paid twice. A job that goes back in the queue stays held. The one exception is a job that failed a check: its node keeps its `earn` but is slashed, and the payer is refunded. The database refuses that refund unless the slash is already written. The slash is not paid to anyone, so with the defaults a caught node loses more than the refund costs.
 - **Out of credits is a clear answer.** `POST /jobs` answers `402` with the job's price and the account's balance. Nothing is queued and nothing is charged.
 - **A node's earnings are spendable.** Each node has its own account, made the first time it earns. `bun run worker api-key` asks the coordinator for an API key to it, signed with the node's key, and that key submits jobs like any other. Node accounts get no starter credits.
 - **Sign-ups are rationed, because each one gives away credits.** One address (an IPv4 address or an IPv6 /64) can make 5 accounts a day, and everyone together 100. Past that, `POST /accounts` answers `429` with the seconds to wait. The coordinator keeps a hash of each address for a day to count this, and nothing longer.
 
-Not built yet: several nodes paying into one account, and the treasury paying for canaries and re-runs.
+The treasury pays for canaries and re-runs like any client, so an honest node earns from checks too. Nothing stops the treasury going below zero.
+
+Not built yet: several nodes paying into one account.
 
 ### Running it
 
@@ -320,6 +346,11 @@ Settings, all environment variables:
 | `IMAGE_SIZES` | coordinator | `1024x1024,896x1152,1152x896,768x1344,1344x768` | The image sizes the coordinator accepts. |
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | coordinator | none | The bucket images are kept in. Without them images are kept in Postgres, which is for local development only. |
 | `S3_REGION`, `S3_URL_STYLE` | coordinator | `auto`, `virtual` | The bucket's region, and whether its URLs put the bucket in the host name (`virtual`) or the path (`path`). |
+| `RERUN_PERCENT` | coordinator | `10` | The share of finished client jobs that are run again on another node. `0` turns re-runs off. |
+| `CANARY_EVERY_MINUTES` | coordinator | `60` | How often an active node gets a canary. |
+| `SLASH_CREDITS` | coordinator | `100` | What a node loses for each failed check. |
+| `IMAGE_MATCH_BITS` | coordinator | `16` | How many of the 64 bits of two images' perceptual hashes may differ for them to agree. |
+| `SEARCH_MATCH_PERCENT` | coordinator | `50` | How much of the shorter list of search results must be in the other for them to agree. |
 | `CLIENT_IP_HEADER` | coordinator | none | The request header that holds the caller's address, for when the coordinator runs behind a proxy. Without it, sign-ups are counted by the address of the connection, which behind a proxy is the proxy's own, so every caller counts as one address. Set it only to a header the proxy overwrites, or callers can pick their own address. |
 | `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
 | `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
@@ -346,7 +377,7 @@ The project has two services:
 | `coordinator` | This repository, branch `main`. Railway rebuilds and redeploys it on every push to `main`. | Start command `bun run coordinator`, health check path `/health`, variables `DATABASE_URL` set to `${{Postgres.DATABASE_URL}}` and `CLIENT_IP_HEADER` set to `x-real-ip`, the header Railway's edge puts the caller's address in. Railway provides `PORT`. |
 | `Postgres` | Railway's Postgres 18, with its own volume. | Defaults. The coordinator reaches it over Railway's private network. |
 
-Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step.
+Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step. When it first starts with verification, every node it already knows goes on probation and has to pass a canary before it gets client jobs again.
 
 Images go in the project's Railway bucket `images`, in Amsterdam. The `coordinator` service reads it through variables that point at the bucket's own: `S3_BUCKET=${{images.BUCKET}}`, `S3_ENDPOINT=${{images.ENDPOINT}}`, `S3_REGION=${{images.REGION}}`, `S3_ACCESS_KEY_ID=${{images.ACCESS_KEY_ID}}` and `S3_SECRET_ACCESS_KEY=${{images.SECRET_ACCESS_KEY}}`. On start the coordinator logs which bucket it uses, or warns that it is keeping images in Postgres when those variables are missing. Railway buckets have no rules for deleting old files, so the coordinator deletes each image itself 24 hours after its job is done.
 
@@ -384,8 +415,11 @@ Effect 4 differs a lot from Effect 3. Its current guide ships inside the package
 - **Auth:** an API key for submitting jobs and reading them back. Workers need no account and no approval, only their own keypair.
 - **Search source:** DuckDuckGo's page without scripts, with no key, so any worker can serve search with nothing to sign up for.
 - **Credits:** whole numbers in an append-only ledger in Postgres. The payer is charged up front, and the node is paid on delivery, less the network's fee.
+- **Verification:** canaries and a 10% sample of re-runs, compared by perceptual hash for images and by URL overlap for search. Two strikes ban a node.
 
 ## Open decisions
 
 - **Client:** an OpenAI-compatible image endpoint so existing apps can point at the network, or a custom API only.
 - **Topology:** one coordinator for v0, and what a more decentralized version would look like later.
+- **Ban evasion:** a banned node can make a new keypair and join again on probation. It then has to pass a canary before it sees a client job, so a ban costs a cheater time and one canary, not much more. Making that costly needs something a node puts at stake, such as credits held as a deposit.
+- **Lazy nodes:** a node that runs fewer steps than asked, or a smaller model, makes an image that may still pass the hash. Only the timing on its receipt hints at it.

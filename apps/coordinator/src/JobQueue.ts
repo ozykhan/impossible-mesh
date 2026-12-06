@@ -21,6 +21,7 @@ import {
   ModelInfo,
   NetworkStatus,
   NodeId,
+  NodeStanding,
   type ResultResponse,
   SearchDefaultLimit,
   type SearchOutput,
@@ -29,17 +30,20 @@ import {
   Signing,
   type SubmitJob,
   TaskKind,
-  UnsupportedImageSize
+  UnsupportedImageSize,
+  Verification as VerificationStatus
 } from "@impossible-mesh/protocol"
 import { Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { Base64Url } from "effect/encoding"
 import { SqlClient } from "effect/sql"
 import { Accounts } from "./Accounts.ts"
+import { fingerprintOf } from "./Fingerprint.ts"
 import { ImageStore, type StoredImage } from "./ImageStore.ts"
 import { Ledger } from "./Ledger.ts"
 import { TREASURY_ACCOUNT_ID } from "./Migrations.ts"
 import { ImageSettings, LedgerSettings, QueueSettings } from "./Settings.ts"
+import { Verification } from "./Verification.ts"
 
 const JobRow = Schema.Struct({
   id: JobId,
@@ -62,7 +66,8 @@ const JobRow = Schema.Struct({
   price: Schema.Int,
   fee: Schema.NullOr(Schema.Int),
   error_code: Schema.NullOr(JobErrorCode),
-  error_message: Schema.NullOr(Schema.String)
+  error_message: Schema.NullOr(Schema.String),
+  verification: VerificationStatus
 })
 
 const decodeJobRow = Schema.decodeUnknownEffect(JobRow)
@@ -80,8 +85,9 @@ const toJob = (row: typeof JobRow.Type): Job => ({
   nodes: row.allowed_nodes,
   clientRef: row.client_ref,
   price: row.price,
-  // A job that fails is refunded in the same step that fails it.
-  refunded: row.status === "failed" && row.price > 0,
+  // A job that fails is refunded in the same step that fails it, and so is a
+  // job whose result failed a check.
+  refunded: (row.status === "failed" || row.verification === "failed") && row.price > 0,
   output: row.output,
   receipt:
     row.status === "done" && row.completed_by && row.output_hash && row.signature && row.leased_at && row.completed_at
@@ -97,6 +103,7 @@ const toJob = (row: typeof JobRow.Type): Job => ({
           fee: row.fee ?? 0
         }
       : null,
+  verification: row.verification,
   error:
     row.status === "failed" && row.error_code !== null
       ? { code: row.error_code, message: row.error_message ?? "" }
@@ -111,7 +118,8 @@ const NodeRow = Schema.Struct({
     device: Schema.optional(Schema.String)
   }),
   last_seen_at: Schema.DateTimeUtcFromDate,
-  busy: Schema.Boolean
+  busy: Schema.Boolean,
+  standing: NodeStanding
 })
 
 const decodeNodeRows = Schema.decodeUnknownEffect(Schema.Array(NodeRow))
@@ -214,6 +222,7 @@ export class JobQueue extends Context.Service<
       const accounts = yield* Accounts
       const ledger = yield* Ledger
       const store = yield* ImageStore
+      const verification = yield* Verification
 
       // A job as its account sees it, with its place in the queue.
       const selectJob = (accountId: AccountId, id: JobId) =>
@@ -398,6 +407,15 @@ export class JobQueue extends Context.Service<
           return Option.none<Assignment>()
         }
         const settings = yield* QueueSettings
+        // A node on probation or in quarantine gets only the canaries made for
+        // it, and a banned node gets nothing.
+        const standing = Option.map(yield* verification.standing(nodeId), (node) => node.standing)
+        if (Option.isNone(standing) || standing.value === "banned") {
+          return Option.none<Assignment>()
+        }
+        yield* verification.prepareCanary(nodeId, capabilities)
+        const onlyCanaries = standing.value !== "active"
+
         const now = yield* DateTime.now
         const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
         const leaseToken = Base64Url.encode(yield* random.randomBytes(32)) as LeaseToken
@@ -413,7 +431,8 @@ export class JobQueue extends Context.Service<
         const modelFits = sql`${fits("model", named("image"))} AND ${fits("engine", named("search"))}`
 
         // SKIP LOCKED lets several polls run at once without two of them
-        // taking the same job.
+        // taking the same job. A canary made for the node goes first, and a
+        // node never gets a re-run of a job it ran itself.
         const rows = yield* sql<{ id: JobId; input: unknown }>`
           UPDATE jobs
           SET status = 'leased',
@@ -428,8 +447,10 @@ export class JobQueue extends Context.Service<
               AND task IN ${sql.in(capabilities.tasks)}
               AND (expires_at IS NULL OR expires_at > ${DateTime.toDate(now)})
               AND (allowed_nodes IS NULL OR allowed_nodes @> ${JSON.stringify([nodeId])}::jsonb)
+              AND (excluded_nodes IS NULL OR NOT excluded_nodes @> ${JSON.stringify([nodeId])}::jsonb)
               AND ${modelFits}
-            ORDER BY created_at, id
+              AND ${onlyCanaries ? sql`purpose = 'canary'` : sql`TRUE`}
+            ORDER BY purpose = 'canary' DESC, created_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
           )
@@ -539,6 +560,12 @@ export class JobQueue extends Context.Service<
         if (input.seed !== undefined && output.seed !== input.seed) {
           return `The image was made with seed ${output.seed}, but the job asked for ${input.seed}`
         }
+        if (input.model !== undefined && output.model !== input.model) {
+          return `The image was made with ${output.model}, but the job asked for ${input.model}`
+        }
+        if (input.steps !== undefined && output.steps !== input.steps) {
+          return `The image was made in ${output.steps} steps, but the job asked for ${input.steps}`
+        }
         if (ImageHeader.looksBlank(header, bytes.length)) {
           return "The image is blank"
         }
@@ -589,6 +616,16 @@ export class JobQueue extends Context.Service<
             }
             return yield* new InvalidOutput({ jobId: id, message: problem })
           }
+          // What the result is compared by when it is checked. An image that
+          // cannot be decoded is not a picture, whatever its header says.
+          const fingerprint = yield* fingerprintOf(output, imageBytes).pipe(Effect.result)
+          if (fingerprint._tag === "Failure") {
+            const failed = yield* failLeased(id, leaseToken, "invalid_output", fingerprint.failure.message)
+            if (!failed) {
+              return yield* new LeaseLost({ jobId: id })
+            }
+            return yield* new InvalidOutput({ jobId: id, message: fingerprint.failure.message })
+          }
           if (output.task === "image" && imageBytes !== undefined) {
             checked = { output, bytes: imageBytes }
             yield* store.put(id, imageBytes, output.image.mime).pipe(Effect.orDie)
@@ -614,6 +651,8 @@ export class JobQueue extends Context.Service<
                     completed_at = ${now},
                     completed_device = (SELECT capabilities->>'device' FROM nodes WHERE nodes.id = jobs.leased_by),
                     fee = ${fee},
+                    fingerprint = ${JSON.stringify(fingerprint.success)}::jsonb,
+                    verification = CASE WHEN purpose = 'client' THEN 'unchecked' ELSE 'pending' END,
                     lease_token = NULL,
                     lease_expires_at = NULL
                 WHERE id = ${id} AND status = 'leased' AND lease_token = ${leaseToken}
@@ -632,6 +671,10 @@ export class JobQueue extends Context.Service<
               const nodeAccount = yield* accounts.ofNode(holder.leased_by)
               yield* ledger.append({ accountId: nodeAccount, kind: "earn", amount: earned, jobId: id })
               yield* ledger.append({ accountId: TREASURY_ACCOUNT_ID, kind: "fee", amount: fee, jobId: id })
+              // A canary or a re-run is judged now, and a client job may be
+              // picked to be run again. The node hears nothing of it here, so
+              // a check looks like any other job.
+              yield* verification.judge(id)
               return { earned }
             })
           )
@@ -653,7 +696,7 @@ export class JobQueue extends Context.Service<
         const imageSettings = yield* ImageSettings
         const since = DateTime.toDate(DateTime.subtractDuration(yield* DateTime.now, settings.onlineWindow))
         const nodes = yield* sql`
-          SELECT n.id, n.capabilities, n.last_seen_at,
+          SELECT n.id, n.capabilities, n.last_seen_at, n.standing,
             EXISTS (SELECT 1 FROM jobs j WHERE j.status = 'leased' AND j.leased_by = n.id) AS busy
           FROM nodes n
           WHERE n.last_seen_at > ${since}
@@ -670,7 +713,8 @@ export class JobQueue extends Context.Service<
             models: node.capabilities.models ?? [],
             device: node.capabilities.device ?? null,
             lastSeenAt: node.last_seen_at,
-            busy: node.busy
+            busy: node.busy,
+            standing: node.standing
           })),
           queued: TaskKind.literals.map((task) => ({
             task,

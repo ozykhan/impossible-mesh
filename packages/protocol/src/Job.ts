@@ -46,6 +46,16 @@ export const Receipt = Schema.Struct({
 })
 export type Receipt = typeof Receipt.Type
 
+// Whether a finished job's result was checked against another node's:
+//   unchecked  it was not picked for a check, or no other node was around to check it
+//   pending    another node is running it again to compare
+//   passed     another node made the same result
+//   failed     the result was wrong: other nodes agreed on a different one. The
+//              node was slashed and the price went back to the account
+//   disputed   the nodes that ran it all disagreed, so nobody was blamed
+export const Verification = Schema.Literals(["unchecked", "pending", "passed", "failed", "disputed"])
+export type Verification = typeof Verification.Type
+
 export const Job = Schema.Struct({
   id: JobId,
   status: JobStatus,
@@ -67,10 +77,12 @@ export const Job = Schema.Struct({
   clientRef: Schema.NullOr(Schema.String),
   // The credits held from the account when the job was submitted.
   price: Credits,
-  // True once a failed job's price has gone back to the account.
+  // True once the job's price has gone back to the account: it failed, or its
+  // result failed a check.
   refunded: Schema.Boolean,
   output: Schema.NullOr(JobOutput),
   receipt: Schema.NullOr(Receipt),
+  verification: Verification,
   // Why the job failed, when it did.
   error: Schema.NullOr(JobError)
 })
