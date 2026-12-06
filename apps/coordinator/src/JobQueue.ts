@@ -22,6 +22,8 @@ import {
   NetworkStatus,
   NodeId,
   type ResultResponse,
+  SearchDefaultLimit,
+  type SearchOutput,
   Sha256Hex,
   SignatureText,
   Signing,
@@ -123,6 +125,25 @@ const ImageRow = Schema.Struct({
 })
 
 const decodeImageRows = Schema.decodeUnknownEffect(Schema.Array(ImageRow))
+
+// What is wrong with a search result, if anything. No results is a fair
+// answer, since some queries match nothing.
+const checkSearch = (input: JobInput, output: SearchOutput): string | undefined => {
+  if (input.task !== "search") {
+    return "The job is not a search job"
+  }
+  if (input.engine !== undefined && output.engine !== input.engine) {
+    return `The results come from ${output.engine}, but the job asked for ${input.engine}`
+  }
+  const limit = input.limit ?? SearchDefaultLimit
+  if (output.results.length > limit) {
+    return `There are ${output.results.length} results, but the job asked for at most ${limit}`
+  }
+  if (new Set(output.results.map((result) => result.url)).size !== output.results.length) {
+    return "The results list the same page more than once"
+  }
+  return undefined
+}
 
 // The image a node handed in, checked and ready to store.
 interface CheckedImage {
@@ -241,6 +262,11 @@ export class JobQueue extends Context.Service<
               const bytes = yield* random.randomBytes(4)
               input = { ...input, seed: new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0) }
             }
+          }
+          // The limit is fixed before the job is queued too, so every node
+          // that runs it is asked for the same number of results.
+          if (input.task === "search" && input.limit === undefined) {
+            input = { ...input, limit: SearchDefaultLimit }
           }
           const price = settings.prices[input.task]
           const id = (yield* random.uuidV4()) as JobId
@@ -375,12 +401,16 @@ export class JobQueue extends Context.Service<
         const now = yield* DateTime.now
         const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
         const leaseToken = Base64Url.encode(yield* random.randomBytes(32)) as LeaseToken
-        // A job that names a model only goes to a node that lists it.
-        const models = (capabilities.models ?? []).map((model) => model.name)
-        const modelFits =
-          models.length === 0
-            ? sql`input->>'model' IS NULL`
-            : sql`(input->>'model' IS NULL OR input->>'model' IN ${sql.in(models)})`
+        // An image job that names a model only goes to a node that lists it
+        // for images, and a search job that names an engine only to a node
+        // that lists it for search.
+        const named = (task: TaskKind) =>
+          (capabilities.models ?? []).filter((model) => model.task === task).map((model) => model.name)
+        const fits = (field: "model" | "engine", names: ReadonlyArray<string>) => {
+          const wanted = field === "model" ? sql`input->>'model'` : sql`input->>'engine'`
+          return names.length === 0 ? sql`${wanted} IS NULL` : sql`(${wanted} IS NULL OR ${wanted} IN ${sql.in(names)})`
+        }
+        const modelFits = sql`${fits("model", named("image"))} AND ${fits("engine", named("search"))}`
 
         // SKIP LOCKED lets several polls run at once without two of them
         // taking the same job.
@@ -549,7 +579,9 @@ export class JobQueue extends Context.Service<
               ? `The job is ${input.task}, but the result is ${output.task}`
               : output.task === "image"
                 ? yield* checkImage(input, output, imageBytes)
-                : undefined
+                : output.task === "search"
+                  ? checkSearch(input, output)
+                  : undefined
           if (problem !== undefined) {
             const failed = yield* failLeased(id, leaseToken, "invalid_output", problem)
             if (!failed) {

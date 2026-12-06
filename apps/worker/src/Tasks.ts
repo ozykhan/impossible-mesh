@@ -8,11 +8,18 @@ import {
   type ImageOutput,
   type ImageSize,
   type JobInput,
-  type JobOutput
+  type JobOutput,
+  type ModelInfo,
+  SearchDefaultLimit,
+  type SearchInput,
+  type SearchOutput,
+  type TaskKind
 } from "@impossible-mesh/protocol"
-import { Clock, Config, Context, Effect, FileSystem, Layer, Option, Path, Schema, Stream } from "effect"
+import { Clock, Config, Context, Duration, Effect, FileSystem, Layer, Option, Path, Schema, Stream } from "effect"
 import { Digest } from "effect/crypto"
+import { HttpClient } from "effect/http"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
+import * as Search from "./Search.ts"
 
 // The model could not run the job. The coordinator is told, so the job fails
 // at once instead of waiting for the lease to run out.
@@ -42,6 +49,14 @@ const mfluxCommand = "mflux-generate-flux2"
 // How much of the model's own output to pass on when it fails.
 const failureLines = 20
 
+// After a search fails this worker stops offering search for this long, so a
+// machine DuckDuckGo has blocked stops taking search jobs for a while instead
+// of failing every one.
+const engineRest = Duration.minutes(10)
+
+// What this worker tells DuckDuckGo it is.
+const defaultUserAgent = "Mozilla/5.0 (compatible; impossible-mesh-worker/0.0.0)"
+
 // The machine this worker runs on, as shown on receipts: "Apple M2 Pro, 32 GB".
 const describeDevice = () => {
   const cpu = cpus()[0]?.model.trim() ?? "Unknown CPU"
@@ -54,11 +69,14 @@ const runEcho = Effect.fnUntraced(function* (input: EchoInput) {
 })
 
 // The tasks this worker runs, and how. Echo always works. Images need mflux
-// on the PATH, which runs FLUX.2 on Apple Silicon.
+// on the PATH, which runs FLUX.2 on Apple Silicon. Search uses DuckDuckGo and
+// needs no key.
 export class Tasks extends Context.Service<
   Tasks,
   {
-    readonly capabilities: Capabilities
+    // What this worker offers now. Search is left out for a while after a
+    // search fails.
+    readonly capabilities: Effect.Effect<Capabilities>
     run(input: JobInput): Effect.Effect<TaskResult, ModelFailed>
   }
 >()("@impossible-mesh/worker/Tasks") {
@@ -78,6 +96,10 @@ export class Tasks extends Context.Service<
       // little faster, at some cost to the image. mflux takes 3, 4, 5, 6 or 8.
       const quantize = yield* Config.option(Config.Literals([3, 4, 5, 6, 8], "IMAGE_QUANTIZE"))
       const device = yield* Config.NonEmptyString("WORKER_DEVICE").pipe(Config.withDefault(describeDevice()))
+      // "auto" searches with DuckDuckGo, "off" never searches.
+      const searchMode = yield* Config.Literals(["auto", "off"], "WORKER_SEARCH").pipe(Config.withDefault("auto"))
+      const userAgent = yield* Config.NonEmptyString("SEARCH_USER_AGENT").pipe(Config.withDefault(defaultUserAgent))
+      const http = yield* HttpClient.HttpClient
 
       const images = imageMode === "auto" && Bun.which(mfluxCommand) !== null
       if (images) {
@@ -161,13 +183,67 @@ export class Tasks extends Context.Service<
         Effect.catchTag("PlatformError", (error) => Effect.fail(new ModelFailed({ message: error.message })))
       )
 
+      const engine = searchMode === "auto" ? Search.duckDuckGo(http, userAgent) : undefined
+      if (engine !== undefined) {
+        yield* Effect.logInfo(`searching with ${engine.name}`)
+      }
+
+      // When search may be offered again after a failure.
+      let restingUntil = 0
+      const searching = Effect.map(Clock.currentTimeMillis, (now) => engine !== undefined && restingUntil <= now)
+
+      const runSearch = Effect.fnUntraced(function* (input: SearchInput) {
+        if (engine === undefined || !(yield* searching)) {
+          return yield* new ModelFailed({ message: "This worker is not searching right now" })
+        }
+        if (input.engine !== undefined && input.engine !== engine.name) {
+          return yield* new ModelFailed({ message: `This worker searches with ${engine.name}, not ${input.engine}` })
+        }
+        const startedAt = yield* Clock.currentTimeMillis
+        const results = yield* engine.search(input.query, input.limit ?? SearchDefaultLimit).pipe(
+          Effect.tapError((error) =>
+            Effect.gen(function* () {
+              restingUntil = (yield* Clock.currentTimeMillis) + Duration.toMillis(engineRest)
+              yield* Effect.logWarning(`${error.message}. Not searching for ${Duration.format(engineRest)}`)
+            })
+          ),
+          Effect.mapError((error) => new ModelFailed({ message: error.message }))
+        )
+        const output: SearchOutput = {
+          task: "search",
+          engine: engine.name,
+          results,
+          ms: (yield* Clock.currentTimeMillis) - startedAt
+        }
+        return { output }
+      })
+
+      const capabilities = Effect.map(searching, (search): Capabilities => {
+        const tasks: Array<TaskKind> = ["echo"]
+        const models: Array<ModelInfo> = []
+        if (images) {
+          tasks.push("image")
+          models.push({ task: "image", name: model, sizes: imageSizes })
+        }
+        if (search && engine !== undefined) {
+          tasks.push("search")
+          models.push({ task: "search", name: engine.name })
+        }
+        return { tasks, models, device }
+      })
+
       return Tasks.of({
-        capabilities: {
-          tasks: images ? ["echo", "image"] : ["echo"],
-          models: images ? [{ task: "image", name: model, sizes: imageSizes }] : [],
-          device
-        },
-        run: (input) => (input.task === "echo" ? runEcho(input) : runImage(input))
+        capabilities,
+        run: (input) => {
+          switch (input.task) {
+            case "echo":
+              return runEcho(input)
+            case "image":
+              return runImage(input)
+            case "search":
+              return runSearch(input)
+          }
+        }
       })
     })
   )

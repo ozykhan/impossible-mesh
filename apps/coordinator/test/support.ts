@@ -42,11 +42,11 @@ const SettingsLive = Layer.succeed(QueueSettings, {
 })
 
 // Round numbers that are easy to check by eye: an echo job costs 10 credits,
-// of which the network keeps 1, and an image 50. Sign-ups are not rationed
-// unless a test says so.
+// of which the network keeps 1, an image 50 and a search 20. Sign-ups are not
+// rationed unless a test says so.
 export const ledgerSettings: LedgerSettings = {
   starterCredits: 100,
-  prices: { echo: 10, image: 50 },
+  prices: { echo: 10, image: 50, search: 20 },
   feePercent: 10,
   signUpWindow: Duration.hours(24),
   signUpsPerAddress: 10_000,

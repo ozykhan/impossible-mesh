@@ -50,7 +50,8 @@ test("the price list shows what is really charged", () =>
       expect(yield* client.prices()).toEqual({
         tasks: [
           { task: "echo", price: 10 },
-          { task: "image", price: 50 }
+          { task: "image", price: 50 },
+          { task: "search", price: 20 }
         ],
         feePercent: 10,
         starterCredits: 100

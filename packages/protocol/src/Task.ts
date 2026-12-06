@@ -3,8 +3,9 @@ import { Sha256Hex } from "./Ids.ts"
 
 // The kinds of work the network can do. "echo" is a stand-in that returns its
 // text, optionally after a delay, so the whole job loop can be exercised
-// without a model. "image" makes a picture from a text prompt.
-export const TaskKind = Schema.Literals(["echo", "image"])
+// without a model. "image" makes a picture from a text prompt. "search"
+// searches the web and returns a list of results.
+export const TaskKind = Schema.Literals(["echo", "image", "search"])
 export type TaskKind = typeof TaskKind.Type
 
 export const EchoInput = Schema.Struct({
@@ -77,13 +78,54 @@ export const ImageOutput = Schema.Struct({
 })
 export type ImageOutput = typeof ImageOutput.Type
 
-export const JobInput = Schema.Union([EchoInput, ImageInput])
+// How many results a search job returns when it does not say, and the most it
+// may ask for.
+export const SearchDefaultLimit = 10
+export const SearchMaxLimit = 20
+
+export const SearchInput = Schema.Struct({
+  task: Schema.Literal("search"),
+  query: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(400)),
+  // The most results to return. When missing, the coordinator stores the
+  // default in the input before the job is queued, so every node that runs
+  // the job, and any re-run, is asked for the same number.
+  limit: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: SearchMaxLimit }))),
+  // The search engine to use, such as "duckduckgo" or "brave". When missing,
+  // any node that can search takes the job with its own engine. Otherwise
+  // only nodes that list this engine do.
+  engine: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)))
+})
+export type SearchInput = typeof SearchInput.Type
+
+// One web page a search found.
+export const SearchResult = Schema.Struct({
+  title: Schema.String.check(Schema.isMaxLength(500)),
+  url: Schema.String.check(Schema.isMaxLength(2_048), Schema.isPattern(/^https?:\/\/[^\s]+$/)),
+  // The text the engine shows under the title. Can be empty.
+  snippet: Schema.String.check(Schema.isMaxLength(1_000))
+})
+export type SearchResult = typeof SearchResult.Type
+
+// What a finished search job returns: the results in the engine's order, best
+// first. No results is a valid answer to a query nothing matches.
+export const SearchOutput = Schema.Struct({
+  task: Schema.Literal("search"),
+  // The engine that actually ran.
+  engine: Schema.String,
+  results: Schema.Array(SearchResult).check(Schema.isMaxLength(SearchMaxLimit)),
+  // How long the search took on the node.
+  ms: Schema.Int
+})
+export type SearchOutput = typeof SearchOutput.Type
+
+export const JobInput = Schema.Union([EchoInput, ImageInput, SearchInput])
 export type JobInput = typeof JobInput.Type
 
-export const JobOutput = Schema.Union([EchoOutput, ImageOutput])
+export const JobOutput = Schema.Union([EchoOutput, ImageOutput, SearchOutput])
 export type JobOutput = typeof JobOutput.Type
 
-// A model a node can run, and for images the sizes it can make.
+// A model a node can run, and for images the sizes it can make. For search,
+// the name is the search engine.
 export const ModelInfo = Schema.Struct({
   task: TaskKind,
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
@@ -92,7 +134,9 @@ export const ModelInfo = Schema.Struct({
 export type ModelInfo = typeof ModelInfo.Type
 
 // What a node says it can run. Jobs are only routed to nodes that list their
-// task kind, and a job that names a model only to nodes that list that model.
+// task kind. An image job that names a model only goes to nodes that list that
+// model for images, and a search job that names an engine only to nodes that
+// list that engine for search.
 export const Capabilities = Schema.Struct({
   tasks: Schema.Array(TaskKind),
   models: Schema.optional(Schema.Array(ModelInfo).check(Schema.isMaxLength(20))),

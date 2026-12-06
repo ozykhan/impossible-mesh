@@ -1,8 +1,9 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { type Assignment, Signing } from "@impossible-mesh/protocol"
+import { type Assignment, SearchDefaultLimit, Signing } from "@impossible-mesh/protocol"
 import { Clock, Console, Duration, Effect, FileSystem, Layer, Schedule } from "effect"
 import { Argument, Command, Flag } from "effect/cli"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
+import { FetchHttpClient } from "effect/http"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
 import { Tasks } from "./Tasks.ts"
@@ -14,7 +15,7 @@ const pollWaitSeconds = 25
 const poll = Effect.gen(function* () {
   const coordinator = yield* Coordinator
   const identity = yield* Identity
-  const { capabilities } = yield* Tasks
+  const capabilities = yield* (yield* Tasks).capabilities
   const timestamp = yield* Clock.currentTimeMillis
   const signature = yield* Signing.sign(identity.privateKey, Signing.pollMessage(timestamp))
   const { assignment } = yield* coordinator
@@ -101,10 +102,13 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
   Layer.provideMerge(SecureRandom.layerWebCrypto)
 )
 
+// The tasks this machine runs. Search reaches the engines over fetch.
+const TasksLive = Tasks.layer.pipe(Layer.provide(Layer.mergeAll(CryptoLive, FetchHttpClient.layer)))
+
 // What every command needs: this node's key, a way to reach the coordinator
 // and the tasks it runs. Built when a command runs, so `--help` touches
 // nothing.
-const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer, Tasks.layer).pipe(Layer.provideMerge(CryptoLive))
+const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer, TasksLive).pipe(Layer.provideMerge(CryptoLive))
 
 // `worker`: join the network and serve jobs until stopped.
 const serve = Command.make("worker", {}, () => Layer.launch(WorkLoop.pipe(Layer.provide(NodeLive)))).pipe(
@@ -142,24 +146,45 @@ const tryImage = Command.make(
     height: Flag.Int("height").pipe(Flag.withDefault(1024)),
     seed: Flag.Int("seed").pipe(Flag.withDefault(42))
   },
-  Effect.fn(
-    function* ({ height, output, prompt, seed, width }) {
-      const tasks = yield* Tasks
-      const fs = yield* FileSystem.FileSystem
-      const result = yield* tasks.run({ task: "image", prompt, width, height, seed })
-      if (result.image === undefined || result.output.task !== "image") {
-        return yield* Console.error("The task made no image")
-      }
-      yield* fs.writeFile(output, result.image)
-      yield* Console.log(`saved ${output}: ${result.output.image.width}x${result.output.image.height}`)
-      yield* Console.log(`model ${result.output.model}, ${result.output.steps} steps, ${result.output.ms} ms`)
-    },
-    Effect.provide(Tasks.layer.pipe(Layer.provide(CryptoLive)))
-  )
+  Effect.fn(function* ({ height, output, prompt, seed, width }) {
+    const tasks = yield* Tasks
+    const fs = yield* FileSystem.FileSystem
+    const result = yield* tasks.run({ task: "image", prompt, width, height, seed })
+    if (result.image === undefined || result.output.task !== "image") {
+      return yield* Console.error("The task made no image")
+    }
+    yield* fs.writeFile(output, result.image)
+    yield* Console.log(`saved ${output}: ${result.output.image.width}x${result.output.image.height}`)
+    yield* Console.log(`model ${result.output.model}, ${result.output.steps} steps, ${result.output.ms} ms`)
+  }, Effect.provide(TasksLive))
 ).pipe(Command.withDescription("Make one image on this machine, to check that the model works"))
 
+// `worker try-search <query>`: run one search here, without the network, to
+// check that DuckDuckGo answers this machine.
+const trySearch = Command.make(
+  "try-search",
+  {
+    query: Argument.String("query"),
+    limit: Flag.Int("limit").pipe(Flag.withDefault(SearchDefaultLimit), Flag.withDescription("The most results"))
+  },
+  Effect.fn(function* ({ limit, query }) {
+    const tasks = yield* Tasks
+    const result = yield* tasks.run({ task: "search", query, limit })
+    if (result.output.task !== "search") {
+      return yield* Console.error("The task made no search results")
+    }
+    const { output } = result
+    for (const [index, item] of output.results.entries()) {
+      yield* Console.log(
+        `${index + 1}. ${item.title}\n   ${item.url}${item.snippet === "" ? "" : `\n   ${item.snippet}`}`
+      )
+    }
+    yield* Console.log(`${output.engine}, ${output.results.length} results, ${output.ms} ms`)
+  }, Effect.provide(TasksLive))
+).pipe(Command.withDescription("Run one search on this machine, to check that DuckDuckGo answers it"))
+
 serve.pipe(
-  Command.withSubcommands([apiKey, tryImage]),
+  Command.withSubcommands([apiKey, tryImage, trySearch]),
   Command.run({ version: "0.0.0" }),
   Effect.provide(BunServices.layer),
   BunRuntime.runMain

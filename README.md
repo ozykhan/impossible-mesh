@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: the job loop, the credits ledger and image jobs work.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it, on what machine, and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded with a reason (see [Repository](#repository)). Workers on Apple Silicon make images with FLUX.2 klein 4B. The search backend, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
+**Status: the job loop, the credits ledger, image jobs and search jobs work.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it, on what machine, and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded with a reason (see [Repository](#repository)). Workers on Apple Silicon make images with FLUX.2 klein 4B, and any worker searches the web through DuckDuckGo. Verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -55,7 +55,7 @@ These are problems seen in existing decentralized inference networks, and in run
 - Loop: poll, run the job, heartbeat while running, sign the result, submit.
 - Backends:
   - **image:** a small open text-to-image model running locally (FLUX.2 klein 4B), with a fixed seed so any job can be reproduced.
-  - **search:** a web search task that returns a list of results (title, URL, snippet).
+  - **search:** a web search task that returns a list of results (title, URL, snippet), from DuckDuckGo's page without scripts, with no key.
 - Untrusted worker code runs in a VM.
 
 ### Credits ledger
@@ -103,7 +103,7 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 
 ### What is built
 
-The job loop, the credits ledger and image jobs, end to end. An `echo` task stands in for search, and lets the loop be tried without a model:
+The job loop, the credits ledger, image jobs and search jobs, end to end. An `echo` task lets the loop be tried without a model or a search engine:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
@@ -155,8 +155,8 @@ A job that fails says why in `error.code`:
 | `expired` | No node took it before its expiry. |
 | `cancelled` | The client cancelled it. |
 | `attempts_exhausted` | Three nodes took it and each went quiet. |
-| `model_error` | The node reported that its model failed. |
-| `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes. |
+| `model_error` | The node reported that its model or search engine failed. |
+| `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes, or there are more search results than asked for. |
 
 Every failed job is refunded. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
 
@@ -181,9 +181,36 @@ The node signs the hash of this output, and the output holds the image's SHA-256
 
 The worker hands the image to the coordinator inside its signed result, and the coordinator puts it in the bucket. Workers never hold the bucket's keys. Before it accepts a result, the coordinator checks that the image is a PNG, JPEG or WebP of the size that was asked for, that its SHA-256 and size match the output, that it was made with the job's seed, and that it is not blank. The blank check is crude: an image that compresses to less than a byte for every 64 pixels is taken to be a flat colour.
 
+### Search jobs
+
+A search job asks for a query and, optionally, how many results to return, from 1 to 20:
+
+```json
+{ "input": { "task": "search", "query": "tallest lighthouse in europe", "limit": 5 } }
+```
+
+When `limit` is missing, the coordinator stores 10 in the input before the job is queued, so every node that runs the job is asked for the same number. `engine` is optional too: a job that names one only goes to nodes that list it. The only engine for now is `duckduckgo`.
+
+The output lists the results in the engine's order, best first:
+
+```json
+{
+  "task": "search",
+  "engine": "duckduckgo",
+  "results": [
+    { "title": "Lighthouse - Wikipedia", "url": "https://en.wikipedia.org/wiki/Lighthouse", "snippet": "A lighthouse is a tower ..." }
+  ],
+  "ms": 640
+}
+```
+
+The node signs the hash of this output, so the receipt's signature covers the results. Before it accepts them, the coordinator checks that there are no more than the job asked for, that each links to an `http` or `https` page, that no page is listed twice, and that they come from the engine the job named. No results is a fair answer, since some queries match nothing.
+
+The worker searches [DuckDuckGo's page without scripts](https://html.duckduckgo.com/html/), which needs no key and no account. It asks for results from the same region on every node (`us-en`), so two nodes running one query find much the same pages, and it leaves at least 2 seconds between its queries. DuckDuckGo shows a bot check to a machine that searches a lot. When that happens, or a search fails in any other way, the job fails as `model_error` and is refunded, and the worker stops offering search for 10 minutes so it does not fail every search job in the queue. DuckDuckGo's terms forbid reselling its results. That is fine for a test network, but it has to change before credits pay out money.
+
 ### Credits
 
-Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, an image costs 50, and the network keeps 10% of each price.
+Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, an image 50 and a search 10, and the network keeps 10% of each price.
 
 - **The ledger is a list of entries that is only ever added to.** An account's balance is the sum of its entries. The database refuses to change or delete an entry.
 
@@ -265,6 +292,19 @@ bun run worker try-image "a lighthouse at dusk"
 
 On a Mac with 16 GB of memory, `IMAGE_QUANTIZE=8` makes the model smaller and a little faster.
 
+#### Searching
+
+Every worker searches unless `WORKER_SEARCH=off`. To check that DuckDuckGo answers the machine before joining the network:
+
+```sh
+bun run worker try-search "tallest lighthouse in europe"
+# 1. <title>
+#    <url>
+#    <snippet>
+# ...
+# duckduckgo, 10 results, 640 ms
+```
+
 Settings, all environment variables:
 
 | Variable | Used by | Default | What it sets |
@@ -276,6 +316,7 @@ Settings, all environment variables:
 | `SIGNUPS_PER_ADDRESS_PER_DAY` | coordinator | `5` | How many accounts one address can make in 24 hours. |
 | `SIGNUPS_PER_DAY` | coordinator | `100` | How many accounts can be made in 24 hours in total. |
 | `IMAGE_PRICE` | coordinator | `50` | What an image job costs. |
+| `SEARCH_PRICE` | coordinator | `10` | What a search job costs. |
 | `IMAGE_SIZES` | coordinator | `1024x1024,896x1152,1152x896,768x1344,1344x768` | The image sizes the coordinator accepts. |
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | coordinator | none | The bucket images are kept in. Without them images are kept in Postgres, which is for local development only. |
 | `S3_REGION`, `S3_URL_STYLE` | coordinator | `auto`, `virtual` | The bucket's region, and whether its URLs put the bucket in the host name (`virtual`) or the path (`path`). |
@@ -286,6 +327,8 @@ Settings, all environment variables:
 | `IMAGE_MODEL` | worker | `flux2-klein-4b` | The mflux model to run. |
 | `IMAGE_STEPS` | worker | `4` | The steps for a job that does not ask for a number. |
 | `IMAGE_QUANTIZE` | worker | none | Quantize the model to 3, 4, 5, 6 or 8 bits: less memory, a little faster, a little worse. |
+| `WORKER_SEARCH` | worker | `auto` | `auto` searches with DuckDuckGo, `off` never does. |
+| `SEARCH_USER_AGENT` | worker | `Mozilla/5.0 (compatible; impossible-mesh-worker/0.0.0)` | What the worker tells DuckDuckGo it is. |
 | `WORKER_DEVICE` | worker | the CPU and memory | The machine as shown on receipts, such as `Apple M2 Pro, 32 GB`. |
 
 ### Deployment
@@ -339,10 +382,10 @@ Effect 4 differs a lot from Effect 3. Its current guide ships inside the package
 - **Image model:** FLUX.2 klein 4B (Apache 2.0, 4 steps). The worker runs mflux's command line for each job, so the model runs in Python while the worker stays in TypeScript.
 - **Transport:** HTTP long-polling between workers and the coordinator.
 - **Auth:** an API key for submitting jobs and reading them back. Workers need no account and no approval, only their own keypair.
+- **Search source:** DuckDuckGo's page without scripts, with no key, so any worker can serve search with nothing to sign up for.
 - **Credits:** whole numbers in an append-only ledger in Postgres. The payer is charged up front, and the node is paid on delivery, less the network's fee.
 
 ## Open decisions
 
-- **Search source:** a search API, a free source, or an LLM with a search tool.
 - **Client:** an OpenAI-compatible image endpoint so existing apps can point at the network, or a custom API only.
 - **Topology:** one coordinator for v0, and what a more decentralized version would look like later.
