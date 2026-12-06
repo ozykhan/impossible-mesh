@@ -282,5 +282,28 @@ export const migrations = Migrator.fromRecord({
     // finished in the last day.
     yield* sql`CREATE INDEX jobs_created_at ON jobs (created_at, id)`
     yield* sql`CREATE INDEX jobs_completed_at ON jobs (completed_at) WHERE completed_at IS NOT NULL`
+  }),
+
+  "0006_client_accounts": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    // A client is an app that submits jobs for its own users, such as
+    // dream-study's Darkroom. The operator sets clients up in the
+    // coordinator's settings, by name, instead of signing up for them.
+    yield* sql`ALTER TABLE accounts DROP CONSTRAINT accounts_kind_check`
+    yield* sql`
+      ALTER TABLE accounts
+        ADD CONSTRAINT accounts_kind_check CHECK (kind IN ('user', 'node', 'treasury', 'client')),
+        ADD COLUMN name text UNIQUE,
+        ADD CONSTRAINT accounts_client_name CHECK ((kind = 'client') = (name IS NOT NULL))
+    `
+
+    // Credits the operator gives a client. Like starter credits, they are
+    // new credits, not taken from any other account.
+    yield* sql`ALTER TABLE ledger_entries DROP CONSTRAINT ledger_entries_kind_check`
+    yield* sql`
+      ALTER TABLE ledger_entries ADD CONSTRAINT ledger_entries_kind_check
+        CHECK (kind IN ('faucet', 'grant', 'hold', 'earn', 'fee', 'refund', 'slash'))
+    `
   })
 })

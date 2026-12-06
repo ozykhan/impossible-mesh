@@ -98,6 +98,72 @@ export const LedgerSettingsFromEnv = Layer.effect(
   })
 )
 
+// An app that submits jobs for its own users, such as dream-study's Darkroom.
+// The operator sets it up here instead of signing up for it, so it gets the
+// credits the operator chooses and not starter credits.
+export interface ClientAccount {
+  // Names the account. Lowercase letters, digits and dashes.
+  readonly name: string
+  // The SHA-256 of the client's API key, as lowercase hex. The key itself is
+  // never in the coordinator's settings; `bun run client-key` makes a pair.
+  readonly apiKeySha256: string
+  // All the credits granted to the client over its life. When this is more
+  // than it has been granted so far, the difference is granted on start.
+  readonly grant: number
+}
+
+// A whole number of credits, written out in digits.
+const CreditsFromDigits = Schema.String.check(Schema.isPattern(/^\d{1,15}$/)).pipe(
+  Schema.decodeTo(Schema.Int, SchemaTransformation.transform<number, string>({ decode: Number, encode: String }))
+)
+
+// "darkroom:<sha256 of the key>:1000000000": one client as
+// NAME:KEY_SHA256:GRANT, several separated by commas.
+export const ClientAccountsFromString = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Array(Schema.Struct({ name: Schema.String, apiKeySha256: Schema.String, grant: Schema.String })),
+    SchemaTransformation.transform<
+      ReadonlyArray<{ readonly name: string; readonly apiKeySha256: string; readonly grant: string }>,
+      string
+    >({
+      decode: (list) =>
+        list
+          .split(",")
+          .map((entry) => entry.trim())
+          .filter((entry) => entry !== "")
+          .map((entry) => {
+            const [name = "", apiKeySha256 = "", grant = ""] = entry.split(":")
+            return { name, apiKeySha256, grant }
+          }),
+      encode: (clients) => clients.map(({ name, apiKeySha256, grant }) => `${name}:${apiKeySha256}:${grant}`).join(",")
+    })
+  ),
+  Schema.decodeTo(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9-]{0,39}$/)),
+        apiKeySha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+        grant: CreditsFromDigits
+      })
+    ).check(
+      Schema.makeFilter((clients) =>
+        new Set(clients.map((client) => client.name)).size === clients.length ? undefined : "client names must differ"
+      )
+    )
+  )
+)
+
+export const ClientAccounts = Context.Reference<ReadonlyArray<ClientAccount>>(
+  "@impossible-mesh/coordinator/ClientAccounts",
+  { defaultValue: () => [] }
+)
+
+// The client accounts the operator set up, read from CLIENT_ACCOUNTS.
+export const ClientAccountsFromEnv = Layer.effect(
+  ClientAccounts,
+  Config.schema(ClientAccountsFromString, "CLIENT_ACCOUNTS").pipe(Config.withDefault([]))
+)
+
 export interface ImageSettings {
   // The sizes an image job may ask for. Anything else is refused before it is
   // queued, with this list.

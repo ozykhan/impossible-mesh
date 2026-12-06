@@ -13,6 +13,7 @@
   "scripts": {
     "coordinator": "bun run --cwd apps/coordinator start",
     "worker": "bun run --cwd apps/worker start",
+    "client-key": "bun run --cwd apps/coordinator client-key",
     "dev:coordinator": "bun run --cwd apps/coordinator dev",
     "dev:worker": "bun run --cwd apps/worker dev",
     "typecheck": "bun run --filter '*' typecheck",

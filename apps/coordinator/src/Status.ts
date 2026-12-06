@@ -251,6 +251,7 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
           const account = (kind: string) => byAccount.find((row) => row.kind === kind)
           return {
             issued: total("faucet"),
+            granted: total("grant"),
             held: held[0]?.held ?? 0,
             paidToNodes: total("earn"),
             fees: total("fee"),
@@ -258,6 +259,8 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
             slashed: -total("slash"),
             userBalances: Number(account("user")?.balance ?? 0),
             users: account("user")?.accounts ?? 0,
+            clientBalances: Number(account("client")?.balance ?? 0),
+            clients: account("client")?.accounts ?? 0,
             nodeBalances: Number(account("node")?.balance ?? 0),
             treasury: Number(account("treasury")?.balance ?? 0)
           }

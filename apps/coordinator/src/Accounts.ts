@@ -5,7 +5,7 @@ import { Base64Url } from "effect/encoding"
 import { IpNetwork, NetAddress } from "effect/net"
 import { SqlClient } from "effect/sql"
 import { Ledger } from "./Ledger.ts"
-import { LedgerSettings } from "./Settings.ts"
+import { type ClientAccount, ClientAccounts, LedgerSettings } from "./Settings.ts"
 
 const encoder = new TextEncoder()
 
@@ -24,11 +24,28 @@ export const signUpBucket = (address: Option.Option<string>): string => {
   return NetAddress.isIpv6Address(ip) ? IpNetwork.format(IpNetwork.fromAddressUnsafe(ip, 64)) : NetAddress.formatIp(ip)
 }
 
+// What setting up the client accounts did, for the start log.
+export interface ProvisionedClients {
+  readonly clients: ReadonlyArray<{
+    readonly name: string
+    readonly accountId: AccountId
+    // Granted now, to make up the total in the settings.
+    readonly added: number
+    // Granted over the account's life, this time included.
+    readonly granted: number
+    readonly balance: number
+  }>
+  // Clients that are no longer in the settings, whose keys stopped working.
+  readonly revoked: ReadonlyArray<string>
+}
+
 // Accounts and their API keys.
 //
-// There are three kinds of account. People sign up for one and get starter
+// There are four kinds of account. People sign up for one and get starter
 // credits. Every node has one that its earnings go to, made the first time it
-// is needed. And the treasury keeps the network's fees.
+// is needed. A client is an app the operator sets up in the coordinator's
+// settings, with credits the operator grants it. And the treasury keeps the
+// network's fees.
 export class Accounts extends Context.Service<
   Accounts,
   {
@@ -40,6 +57,10 @@ export class Accounts extends Context.Service<
     ofNode(nodeId: NodeId): Effect.Effect<AccountId>
     // A new API key for a node's account, replacing any earlier one.
     issueNodeApiKey(nodeId: NodeId): Effect.Effect<NodeApiKey>
+    // Make the client accounts match the settings: each listed client has an
+    // account that its key opens and has been granted its credits, and the
+    // key of a client no longer listed stops working.
+    provisionClients(clients: ReadonlyArray<ClientAccount>): Effect.Effect<ProvisionedClients>
   }
 >()("@impossible-mesh/coordinator/Accounts") {
   static readonly layer = Layer.effect(
@@ -158,7 +179,87 @@ export class Accounts extends Context.Service<
         return { accountId, apiKey, balance: yield* ledger.balance(accountId) }
       }, Effect.orDie)
 
-      return Accounts.of({ create, authenticate, ofNode, issueNodeApiKey })
+      const provisionClients = Effect.fn("Accounts.provisionClients")(function* (
+        clients: ReadonlyArray<ClientAccount>
+      ) {
+        return yield* sql.withTransaction(
+          Effect.gen(function* () {
+            // Two coordinators starting at once must not both grant the
+            // difference.
+            yield* sql`SELECT pg_advisory_xact_lock(7226002)`
+            const now = DateTime.toDate(yield* DateTime.now)
+
+            const listed = new Set(clients.map((client) => client.name))
+            const existing = yield* sql<{ id: AccountId; name: string }>`
+              SELECT id, name FROM accounts WHERE kind = 'client' AND api_key_hash IS NOT NULL
+            `
+            const revoked: Array<string> = []
+            for (const account of existing) {
+              if (!listed.has(account.name)) {
+                yield* sql`UPDATE accounts SET api_key_hash = NULL WHERE id = ${account.id}`
+                revoked.push(account.name)
+              }
+            }
+
+            const provisioned: Array<ProvisionedClients["clients"][number]> = []
+            for (const client of clients) {
+              // A changed key replaces the old one, which stops working.
+              const rows = yield* sql<{ id: AccountId }>`
+                INSERT INTO accounts (id, kind, name, api_key_hash, created_at)
+                VALUES (${yield* random.uuidV4()}, 'client', ${client.name}, ${client.apiKeySha256}, ${now})
+                ON CONFLICT (name) DO UPDATE SET api_key_hash = EXCLUDED.api_key_hash
+                RETURNING id
+              `
+              const accountId = rows[0]!.id
+              const totals = yield* sql<{ granted: string }>`
+                SELECT COALESCE(SUM(amount), 0)::text AS granted FROM ledger_entries
+                WHERE account_id = ${accountId} AND kind = 'grant'
+              `
+              const granted = Number(totals[0]?.granted ?? 0)
+              // The ledger is only ever added to, so a lower total takes
+              // nothing back.
+              const added = Math.max(0, client.grant - granted)
+              yield* ledger.append({ accountId, kind: "grant", amount: added })
+              provisioned.push({
+                name: client.name,
+                accountId,
+                added,
+                granted: granted + added,
+                balance: yield* ledger.balance(accountId)
+              })
+            }
+            return { clients: provisioned, revoked }
+          })
+        )
+      }, Effect.orDie)
+
+      return Accounts.of({ create, authenticate, ofNode, issueNodeApiKey, provisionClients })
     })
   )
 }
+
+// Sets up the client accounts in CLIENT_ACCOUNTS when the coordinator starts,
+// before it serves anything, and says what it did.
+export const ClientAccountsProvisioned = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const accounts = yield* Accounts
+    const clients = yield* ClientAccounts
+    const result = yield* accounts.provisionClients(clients)
+    for (const client of result.clients) {
+      const wanted = clients.find((entry) => entry.name === client.name)?.grant ?? 0
+      yield* Effect.logInfo(
+        `client account ${client.name} (${client.accountId}): ` +
+          (client.added > 0 ? `granted ${client.added} credits now, ` : "") +
+          `${client.granted} granted in all, balance ${client.balance}`
+      )
+      if (client.granted > wanted) {
+        yield* Effect.logWarning(
+          `client account ${client.name} was already granted ${client.granted} credits, more than the ${wanted} in CLIENT_ACCOUNTS. The ledger never takes credits back, so nothing changed.`
+        )
+      }
+    }
+    for (const name of result.revoked) {
+      yield* Effect.logWarning(`client account ${name} is no longer in CLIENT_ACCOUNTS, so its API key stopped working`)
+    }
+  })
+)

@@ -6,6 +6,7 @@
   "scripts": {
     "start": "bun src/main.ts",
     "dev": "bun --watch src/main.ts",
+    "client-key": "bun src/client-key.ts",
     "typecheck": "effect-tsgo tsc && effect-tsgo tsc -p dashboard"
   },
   "dependencies": {
