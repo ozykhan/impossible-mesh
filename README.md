@@ -164,7 +164,7 @@ Settings, all environment variables:
 The coordinator runs on [Railway](https://railway.com), in the project `impossible-mesh`, at:
 
 ```
-https://coordinator-production-c61e0fb2.up.railway.app
+https://coordinator-production-ca211763.up.railway.app
 ```
 
 The project has two services:
@@ -180,7 +180,7 @@ To join the network with a worker, on any machine with Bun:
 
 ```sh
 bun install
-COORDINATOR_URL=https://coordinator-production-c61e0fb2.up.railway.app bun run worker
+COORDINATOR_URL=https://coordinator-production-ca211763.up.railway.app bun run worker
 ```
 
 The worker only makes outbound HTTPS requests, so it works from behind a home router with nothing to open or forward. A machine that sleeps stops asking for jobs and gets none. If it sleeps while holding a job, the job goes to another worker about 30 seconds later.
