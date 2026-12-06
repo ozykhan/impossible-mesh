@@ -3,28 +3,72 @@ import {
   CurrentAccount,
   InvalidSignature,
   MeshApi,
+  type NodeId,
   Signing,
+  TaskKind,
   Unauthorized
 } from "@impossible-mesh/protocol"
 import { Clock, Duration, Effect, Layer, Option, Redacted, Schedule } from "effect"
 import { Signature } from "effect/crypto"
+import type { HttpServerRequest } from "effect/http"
 import { HttpApiBuilder } from "effect/http-api"
+import { Accounts } from "./Accounts.ts"
 import { JobQueue } from "./JobQueue.ts"
-import { QueueSettings } from "./Settings.ts"
+import { Ledger } from "./Ledger.ts"
+import { LedgerSettings, QueueSettings } from "./Settings.ts"
 
 export const SystemHandlers = HttpApiBuilder.group(MeshApi, "system", (handlers) =>
   handlers.handleAll({
-    health: () => Effect.succeed({ status: "ok" as const })
+    health: () => Effect.succeed({ status: "ok" as const }),
+    prices: Effect.fn(function* () {
+      const settings = yield* LedgerSettings
+      return {
+        tasks: TaskKind.literals.map((task) => ({ task, price: settings.prices[task] })),
+        feePercent: settings.feePercent,
+        starterCredits: settings.starterCredits
+      }
+    })
   })
 )
+
+// Where a request came from: the header a trusted proxy sets when one is
+// configured, otherwise the address of the connection itself.
+export const clientAddress = (
+  request: HttpServerRequest.HttpServerRequest,
+  header: Option.Option<string>
+): Option.Option<string> =>
+  header.pipe(
+    Option.flatMapNullishOr((name) => request.headers[name]),
+    Option.orElse(() => request.remoteAddress)
+  )
+
+// How many ledger entries an account can read back at once.
+const entriesLimit = 100
 
 export const AccountsHandlers = HttpApiBuilder.group(
   MeshApi,
   "accounts",
   Effect.fn(function* (handlers) {
+    const accounts = yield* Accounts
+    const ledger = yield* Ledger
     const queue = yield* JobQueue
     return handlers.handleAll({
-      create: () => queue.createAccount
+      create: Effect.fn(function* ({ request }) {
+        const settings = yield* LedgerSettings
+        return yield* accounts.create(clientAddress(request, settings.clientAddressHeader))
+      }),
+      balance: Effect.fn(function* () {
+        const account = yield* CurrentAccount
+        return {
+          accountId: account.id,
+          balance: yield* ledger.balance(account.id),
+          held: yield* queue.held(account.id)
+        }
+      }),
+      entries: Effect.fn(function* () {
+        const account = yield* CurrentAccount
+        return { entries: yield* ledger.entries(account.id, entriesLimit) }
+      })
     })
   })
 )
@@ -33,10 +77,10 @@ export const AccountsHandlers = HttpApiBuilder.group(
 export const AuthorizationLive = Layer.effect(
   Authorization,
   Effect.gen(function* () {
-    const queue = yield* JobQueue
+    const accounts = yield* Accounts
     return Authorization.of({
       bearer: Effect.fn(function* (httpEffect, { credential }) {
-        const account = yield* queue.authenticate(Redacted.value(credential))
+        const account = yield* accounts.authenticate(Redacted.value(credential))
         if (Option.isNone(account)) {
           return yield* new Unauthorized({ message: "Missing or unknown API key" })
         }
@@ -69,26 +113,34 @@ export const WorkersHandlers = HttpApiBuilder.group(
   "workers",
   Effect.fn(function* (handlers) {
     const queue = yield* JobQueue
+    const accounts = yield* Accounts
     const signer = yield* Signature.Signature
+
+    // A request that carries a timestamp signed with the node's key. The
+    // signature proves the caller holds the key, and the skew limit stops an
+    // old signed request from being replayed.
+    const verifyFresh = Effect.fnUntraced(function* (
+      request: { readonly nodeId: NodeId; readonly timestamp: number; readonly signature: string },
+      message: (timestamp: number) => Uint8Array
+    ) {
+      const settings = yield* QueueSettings
+      const now = yield* Clock.currentTimeMillis
+      if (Math.abs(now - request.timestamp) > Duration.toMillis(settings.maxClockSkew)) {
+        return yield* new InvalidSignature({ message: "The timestamp is too far from the coordinator's clock" })
+      }
+      const valid = yield* Signing.verify(request.nodeId, request.signature, message(request.timestamp)).pipe(
+        Effect.provideService(Signature.Signature, signer)
+      )
+      if (!valid) {
+        return yield* new InvalidSignature({ message: "The request is not signed by the node's key" })
+      }
+    })
 
     return handlers.handleAll({
       poll: Effect.fn(function* ({ payload }) {
         const settings = yield* QueueSettings
         const startedAt = yield* Clock.currentTimeMillis
-
-        // The signed timestamp proves the caller holds the node's key, and the
-        // skew limit stops an old signed request from being replayed.
-        if (Math.abs(startedAt - payload.timestamp) > Duration.toMillis(settings.maxClockSkew)) {
-          return yield* new InvalidSignature({ message: "The timestamp is too far from the coordinator's clock" })
-        }
-        const valid = yield* Signing.verify(
-          payload.nodeId,
-          payload.signature,
-          Signing.pollMessage(payload.timestamp)
-        ).pipe(Effect.provideService(Signature.Signature, signer))
-        if (!valid) {
-          return yield* new InvalidSignature({ message: "The poll is not signed by the node's key" })
-        }
+        yield* verifyFresh(payload, Signing.pollMessage)
 
         yield* queue.seen(payload.nodeId, payload.capabilities)
 
@@ -114,7 +166,11 @@ export const WorkersHandlers = HttpApiBuilder.group(
         const leaseExpiresAt = yield* queue.heartbeat(payload.jobId, payload.leaseToken)
         return { leaseExpiresAt }
       }),
-      result: ({ payload }) => queue.complete(payload.jobId, payload.leaseToken, payload.output, payload.signature)
+      result: ({ payload }) => queue.complete(payload.jobId, payload.leaseToken, payload.output, payload.signature),
+      apiKey: Effect.fn(function* ({ payload }) {
+        yield* verifyFresh(payload, Signing.apiKeyMessage)
+        return yield* accounts.issueNodeApiKey(payload.nodeId)
+      })
     })
   })
 )

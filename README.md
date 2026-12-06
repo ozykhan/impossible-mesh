@@ -1,6 +1,6 @@
 # A crude decentralized inference network
 
-**Status: the job loop works, with a stand-in task.** A client can submit a job, a worker leases it, heartbeats while it runs and returns a signed result, and a job whose worker goes quiet moves to another worker (see [Repository](#repository)). Credits, the real image and search backends, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
+**Status: the job loop and the credits ledger work, with a stand-in task.** A new account gets starter credits. Submitting a job holds its price, a worker leases the job, heartbeats while it runs and returns a signed result, and is paid for it. The result comes back with a receipt that says which node ran it and where the credits went. A job whose worker goes quiet moves to another worker, and a job that fails is refunded (see [Repository](#repository)). The real image and search backends, verification and the dashboard are not built yet. Some design choices are still open (see [Open decisions](#open-decisions)).
 
 ## Goal
 
@@ -103,23 +103,49 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 
 ### What is built
 
-The job loop, end to end, with an `echo` task standing in for the image and search backends:
+The job loop and the credits ledger, end to end, with an `echo` task standing in for the image and search backends:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
-| `POST /accounts` | anyone | Sign up. Returns an account id and an API key, shown once. |
-| `POST /jobs` | a client, with its API key | Submit a job. |
-| `GET /jobs/:id` | a client, with its API key | Read a job: its status, its output, and a receipt naming the node that ran it. |
+| `POST /accounts` | anyone | Sign up. Returns an account id, an API key, shown once, and the starter credits. |
+| `GET /accounts/me` | a client, with its API key | The account's balance, and how much of it is held for jobs still in flight. |
+| `GET /accounts/me/entries` | a client, with its API key | The account's last 100 ledger entries. |
+| `GET /prices` | anyone | What each kind of job costs, the network's fee and the starter credits. |
+| `POST /jobs` | a client, with its API key | Submit a job. Holds its price, or answers 402 if the account cannot afford it. |
+| `GET /jobs/:id` | a client, with its API key | Read a job: its status, its output, and a receipt with the node that ran it and what it cost. |
 | `POST /workers/poll` | a worker | Ask for a job. The coordinator holds the request open for up to 25 seconds until one turns up. |
 | `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
-| `POST /workers/result` | a worker | Hand in the output, signed. |
+| `POST /workers/result` | a worker | Hand in the output, signed. The worker is paid here. |
+| `POST /workers/api-key` | a worker | Get an API key to the account the worker's earnings go to. |
 | `GET /health` | anyone | Liveness check. |
 
-- **Only clients need an API key.** Submitting a job and reading it back take `Authorization: Bearer <api key>`, and an account only sees its own jobs. Everything a worker calls is open.
+- **Only clients need an API key.** Submitting a job, reading it back and reading the account take `Authorization: Bearer <api key>`, and an account only sees its own jobs and its own ledger. Everything a worker calls is open.
 - **Anyone can join as a worker.** A worker makes its own Ed25519 keypair on first start and keeps it in `~/.impossible-mesh/worker-key`. The public key is its node id. It signs each poll and each result with that key, so nobody else can act as that node.
 - **Workers pull, the coordinator never pushes.** A job only goes to a worker that is asking for one at that moment. A machine that is asleep or offline is not asking, so it gets nothing.
-- **Leases and heartbeats.** A leased job belongs to one worker for 30 seconds, and the worker heartbeats every 10 seconds to keep it. If the heartbeats stop, the lease runs out and the job goes back in the queue. After 3 attempts it is marked failed.
-- **Receipts.** A finished job carries the node id, the hash of the output and the node's signature over it, so anyone can check the result against the node's public key.
+- **Leases and heartbeats.** A leased job belongs to one worker for 30 seconds, and the worker heartbeats every 10 seconds to keep it. If the heartbeats stop, the lease runs out and the job goes back in the queue. After 3 attempts it is marked failed and its price goes back to the payer.
+- **Receipts.** A finished job carries the node id, when it started and finished, the hash of the output and the node's signature over it, so anyone can check the result against the node's public key. It also says what the job cost and how that was split: `charged` = `paidToNode` + `fee`.
+
+### Credits
+
+Credits are whole numbers. With the default settings a new account starts with 1000, an `echo` job costs 10, and the network keeps 10% of each price.
+
+- **The ledger is a list of entries that is only ever added to.** An account's balance is the sum of its entries. The database refuses to change or delete an entry.
+
+  | Entry | Amount | When |
+  |---|---|---|
+  | `faucet` | + | Starter credits for a new account. |
+  | `hold` | − | The price of a job, taken from the payer when the job is submitted. |
+  | `earn` | + | The node's share, when it delivers the job. |
+  | `fee` | + | The network's share of a delivered job, kept by the treasury account. |
+  | `refund` | + | The price of a job that failed, returned to the payer. |
+  | `slash` | − | A penalty for a failed check. Not used until verification is built. |
+
+- **A job's entries always add up to zero.** The payer's `hold` is matched either by the node's `earn` plus the `fee`, or by a `refund`. Each of those is written in the same transaction as the job's change of status, and the database allows one outcome per job, so credits are neither lost nor paid twice. A job that goes back in the queue stays held.
+- **Out of credits is a clear answer.** `POST /jobs` answers `402` with the job's price and the account's balance. Nothing is queued and nothing is charged.
+- **A node's earnings are spendable.** Each node has its own account, made the first time it earns. `bun run worker api-key` asks the coordinator for an API key to it, signed with the node's key, and that key submits jobs like any other. Node accounts get no starter credits.
+- **Sign-ups are rationed, because each one gives away credits.** One address (an IPv4 address or an IPv6 /64) can make 5 accounts a day, and everyone together 100. Past that, `POST /accounts` answers `429` with the seconds to wait. The coordinator keeps a hash of each address for a day to count this, and nothing longer.
+
+Not built yet: several nodes paying into one account, the node's hardware on the receipt, and the treasury paying for canaries and re-runs.
 
 ### Running it
 
@@ -137,16 +163,31 @@ Then sign up and run a job:
 
 ```sh
 curl -X POST localhost:8787/accounts
-# {"accountId":"...","apiKey":"im_..."}
+# {"accountId":"...","apiKey":"im_...","balance":1000}
 
 curl -X POST localhost:8787/jobs \
   -H "authorization: Bearer im_..." -H "content-type: application/json" \
   -d '{"task":"echo","text":"hello","delayMs":5000}'
-# {"id":"...","status":"queued",...}
+# {"id":"...","status":"queued","price":10,...}
 
 curl localhost:8787/jobs/<id> -H "authorization: Bearer im_..."
-# {"status":"done","output":{"task":"echo","text":"hello"},"receipt":{"nodeId":"...",...}}
+# {"status":"done","output":{"task":"echo","text":"hello"},
+#  "receipt":{"nodeId":"...","charged":10,"paidToNode":9,"fee":1,...}}
+
+curl localhost:8787/accounts/me -H "authorization: Bearer im_..."
+# {"accountId":"...","balance":990,"held":0}
 ```
+
+The worker logs what each job earned. To spend it, get an API key for the worker's own account and use it like the one above:
+
+```sh
+bun run worker api-key
+# account  ...
+# balance  9 credits
+# api key  im_...
+```
+
+Each call makes a new key and retires the one before it.
 
 To see a job survive a dead worker, start two workers (give the second its own `WORKER_KEY_FILE`), submit a job with a long `delayMs`, and kill the worker that took it. About 30 seconds later the other worker picks the job up and finishes it.
 
@@ -156,6 +197,11 @@ Settings, all environment variables:
 |---|---|---|---|
 | `DATABASE_URL` | coordinator | none | The Postgres to use. Without it the coordinator runs an embedded Postgres (PGlite) that keeps its data in `apps/coordinator/.data/`. That is for local development only. |
 | `PORT`, `HOST` | coordinator | `8787`, `0.0.0.0` | Where the coordinator listens. |
+| `STARTER_CREDITS` | coordinator | `1000` | The credits a new account starts with. |
+| `FEE_PERCENT` | coordinator | `10` | The share of each job's price the network keeps, rounded down to a whole credit. |
+| `SIGNUPS_PER_ADDRESS_PER_DAY` | coordinator | `5` | How many accounts one address can make in 24 hours. |
+| `SIGNUPS_PER_DAY` | coordinator | `100` | How many accounts can be made in 24 hours in total. |
+| `CLIENT_IP_HEADER` | coordinator | none | The request header that holds the caller's address, for when the coordinator runs behind a proxy. Without it, sign-ups are counted by the address of the connection, which behind a proxy is the proxy's own, so every caller counts as one address. Set it only to a header the proxy overwrites, or callers can pick their own address. |
 | `COORDINATOR_URL` | worker | `http://localhost:8787` | The coordinator to connect to. |
 | `WORKER_KEY_FILE` | worker | `~/.impossible-mesh/worker-key` | Where the worker keeps its keypair. |
 
@@ -171,7 +217,7 @@ The project has two services:
 
 | Service | What it is | Settings |
 |---|---|---|
-| `coordinator` | This repository, branch `main`. Railway rebuilds and redeploys it on every push to `main`. | Start command `bun run coordinator`, health check path `/health`, variable `DATABASE_URL` set to `${{Postgres.DATABASE_URL}}`. Railway provides `PORT`. |
+| `coordinator` | This repository, branch `main`. Railway rebuilds and redeploys it on every push to `main`. | Start command `bun run coordinator`, health check path `/health`, variables `DATABASE_URL` set to `${{Postgres.DATABASE_URL}}` and `CLIENT_IP_HEADER` set to `x-real-ip`, the header Railway's edge puts the caller's address in. Railway provides `PORT`. |
 | `Postgres` | Railway's Postgres 18, with its own volume. | Defaults. The coordinator reaches it over Railway's private network. |
 
 Those settings live on the Railway service and not in a config file, because Railway no longer accepts `railway.json` for new services. The coordinator creates its tables on start, so there is no migration step.
@@ -207,6 +253,7 @@ Effect 4 differs a lot from Effect 3. Its current guide ships inside the package
 - **Storage:** Postgres for the queue and the ledger. Images go in Railway buckets.
 - **Transport:** HTTP long-polling between workers and the coordinator.
 - **Auth:** an API key for submitting jobs and reading them back. Workers need no account and no approval, only their own keypair.
+- **Credits:** whole numbers in an append-only ledger in Postgres. The payer is charged up front, and the node is paid on delivery, less the network's fee.
 
 ## Open decisions
 

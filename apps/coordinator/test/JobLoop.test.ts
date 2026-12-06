@@ -2,10 +2,11 @@ import { afterAll, beforeEach, expect, test } from "bun:test"
 import { Signing } from "@impossible-mesh/protocol"
 import { DateTime, Effect, Fiber } from "effect"
 import { JobQueue } from "../src/JobQueue.ts"
-import { clientFor, expireLease, makeNode, reset, run, runtime, signUp } from "./support.ts"
+import { clientFor, expireLease, makeNode, makeHarness, reset, signUp } from "./support.ts"
 
+const { run, dispose } = makeHarness()
 beforeEach(() => run(reset))
-afterAll(() => runtime.dispose())
+afterAll(dispose)
 
 const echo = (text: string) => ({ task: "echo", text }) as const
 

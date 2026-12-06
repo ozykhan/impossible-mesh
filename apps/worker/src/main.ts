@@ -1,6 +1,7 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
 import { type Assignment, Signing } from "@impossible-mesh/protocol"
-import { Clock, Duration, Effect, Layer, Schedule } from "effect"
+import { Clock, Console, Duration, Effect, Layer, Schedule } from "effect"
+import { Command } from "effect/cli"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
@@ -42,14 +43,14 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
 
   const outputHash = yield* Signing.hashOutput(output)
   const signature = yield* Signing.sign(identity.privateKey, Signing.resultMessage(jobId, outputHash))
-  yield* coordinator.result({ jobId, leaseToken, output, signature }).pipe(
+  const { earned } = yield* coordinator.result({ jobId, leaseToken, output, signature }).pipe(
     Effect.retry({
       schedule: Schedule.exponential("500 millis"),
       times: 3,
       while: (error) => error._tag === "CoordinatorUnreachable"
     })
   )
-  yield* Effect.logInfo(`job ${jobId} done`)
+  yield* Effect.logInfo(`job ${jobId} done, earned ${earned} credits`)
 })
 
 // Ask for work, do it, repeat. Nothing here is fatal: a coordinator that is
@@ -71,10 +72,37 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
   Layer.provideMerge(SecureRandom.layerWebCrypto)
 )
 
-const WorkerLive = WorkLoop.pipe(
-  Layer.provide([Coordinator.layer, Identity.layer]),
-  Layer.provide(CryptoLive),
-  Layer.provide(BunServices.layer)
+// What every command needs: this node's key and a way to reach the
+// coordinator. Built when a command runs, so `--help` touches nothing.
+const NodeLive = Layer.mergeAll(Coordinator.layer, Identity.layer).pipe(Layer.provideMerge(CryptoLive))
+
+// `worker`: join the network and serve jobs until stopped.
+const serve = Command.make("worker", {}, () => Layer.launch(WorkLoop.pipe(Layer.provide(NodeLive)))).pipe(
+  Command.withDescription("Join the network and serve jobs")
 )
 
-Layer.launch(WorkerLive).pipe(BunRuntime.runMain)
+// `worker api-key`: what this node earns goes to its own account. This asks
+// the coordinator for an API key to that account, so the credits can be spent
+// on jobs like any other account's. The request is signed with the node's key.
+const apiKey = Command.make(
+  "api-key",
+  {},
+  Effect.fn(function* () {
+    const coordinator = yield* Coordinator
+    const identity = yield* Identity
+    const timestamp = yield* Clock.currentTimeMillis
+    const signature = yield* Signing.sign(identity.privateKey, Signing.apiKeyMessage(timestamp))
+    const account = yield* coordinator.apiKey({ nodeId: identity.nodeId, timestamp, signature })
+    yield* Console.log(`account  ${account.accountId}`)
+    yield* Console.log(`balance  ${account.balance} credits`)
+    yield* Console.log(`api key  ${account.apiKey}`)
+    yield* Console.log("Keep the key safe: it is shown once, and it replaces any key this node was given before.")
+  }, Effect.provide(NodeLive))
+).pipe(Command.withDescription("Get an API key for spending the credits this node has earned"))
+
+serve.pipe(
+  Command.withSubcommands([apiKey]),
+  Command.run({ version: "0.0.0" }),
+  Effect.provide(BunServices.layer),
+  BunRuntime.runMain
+)
