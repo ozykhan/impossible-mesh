@@ -10,6 +10,8 @@
   },
   "dependencies": {
     "@effect/platform-bun": "4.2.0",
+    "@effect/sql-pg": "4.2.0",
+    "@effect/sql-pglite": "4.2.0",
     "@impossible-mesh/protocol": "workspace:*",
     "effect": "4.2.0"
   }
