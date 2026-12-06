@@ -7,6 +7,7 @@ import { FetchHttpClient } from "effect/http"
 import { CheatTasks } from "./Cheat.ts"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
+import { Settings } from "./Settings.ts"
 import { Tasks } from "./Tasks.ts"
 
 // How long the coordinator may hold a poll open. Kept under 30 seconds so the
@@ -114,11 +115,15 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
 // The tasks this machine runs. Search reaches the engines over fetch.
 const TasksLive = Tasks.layer.pipe(Layer.provide(Layer.mergeAll(CryptoLive, FetchHttpClient.layer)))
 
-// What every command needs: this node's key, a way to reach the coordinator
-// and the tasks it runs. Built when a command runs, so `--help` touches
-// nothing.
+// What every command that talks to the network needs: this node's key, a way
+// to reach the coordinator and the tasks it runs. Built when a command runs,
+// so `--help` touches nothing. The settings come first, so their questions are
+// answered before anything else starts or logs.
 const nodeLive = (tasks: typeof TasksLive) =>
-  Layer.mergeAll(Coordinator.layer, Identity.layer, tasks).pipe(Layer.provideMerge(CryptoLive))
+  Layer.mergeAll(Coordinator.layer, Identity.layer, tasks).pipe(
+    Layer.provide(Settings.layer),
+    Layer.provideMerge(CryptoLive)
+  )
 const NodeLive = nodeLive(TasksLive)
 
 // `worker`: join the network and serve jobs until stopped. `--cheat` makes it

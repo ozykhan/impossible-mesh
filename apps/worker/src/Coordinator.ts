@@ -12,9 +12,10 @@ import {
   type ResultRequest,
   type ResultResponse
 } from "@impossible-mesh/protocol"
-import { Config, Context, type DateTime, Effect, Layer, Schema } from "effect"
+import { Context, type DateTime, Effect, Layer, Schema } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
 import { HttpApiClient } from "effect/http-api"
+import { Settings } from "./Settings.ts"
 
 // The coordinator could not be reached, or answered with something that is not
 // part of the API. Always worth trying again later.
@@ -43,7 +44,7 @@ export class Coordinator extends Context.Service<
   static readonly layer = Layer.effect(
     Coordinator,
     Effect.gen(function* () {
-      const baseUrl = yield* Config.URL("COORDINATOR_URL").pipe(Config.withDefault(new URL("http://localhost:8787")))
+      const { coordinatorUrl: baseUrl } = yield* Settings
       yield* Effect.logInfo(`using coordinator at ${baseUrl.origin}`)
 
       const httpClient = yield* HttpClient.HttpClient
