@@ -49,10 +49,12 @@ test("the price list shows what is really charged", () =>
       const client = yield* clientFor("")
       expect(yield* client.prices()).toEqual({
         tasks: [
-          { task: "echo", price: 10 },
-          { task: "image", price: 50 },
-          { task: "search", price: 20 }
+          { task: "echo", price: 10, per: "job" },
+          { task: "image", price: 50, per: "job" },
+          { task: "search", price: 20, per: "job" },
+          { task: "train", price: 15, per: "step" }
         ],
+        loraImagePrice: 80,
         feePercent: 10,
         starterCredits: 100
       })
@@ -160,7 +162,7 @@ test("a job that fails is refunded in full", () =>
 
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(job.id)
-      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0, timedOut: 0 })
 
       const failed = yield* client.jobs.get({ params: { id: job.id } })
       expect(failed.status).toBe("failed")

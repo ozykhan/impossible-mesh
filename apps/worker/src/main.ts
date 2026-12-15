@@ -1,6 +1,6 @@
 import { BunRuntime, BunServices } from "@effect/platform-bun"
-import { type Assignment, SearchDefaultLimit, Signing } from "@impossible-mesh/protocol"
-import { Clock, Console, Data, Duration, Effect, FileSystem, Layer, Runtime, Schedule } from "effect"
+import { type Assignment, type ProgressReport, SearchDefaultLimit, Signing } from "@impossible-mesh/protocol"
+import { Clock, Console, Data, Duration, Effect, FileSystem, Layer, Ref, Runtime, Schedule } from "effect"
 import { Argument, Command, Flag } from "effect/cli"
 import { Digest, SecureRandom, Signature } from "effect/crypto"
 import { FetchHttpClient } from "effect/http"
@@ -8,7 +8,7 @@ import { CheatTasks } from "./Cheat.ts"
 import { Coordinator } from "./Coordinator.ts"
 import { Identity } from "./Identity.ts"
 import { Settings } from "./Settings.ts"
-import { Tasks } from "./Tasks.ts"
+import { type JobContext, ModelFailed, Tasks } from "./Tasks.ts"
 
 // How long the coordinator may hold a poll open. Kept under 30 seconds so the
 // request sits well inside proxy timeouts.
@@ -38,13 +38,20 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
   const coordinator = yield* Coordinator
   const identity = yield* Identity
   const tasks = yield* Tasks
+  const digest = yield* Digest.Digest
   const { jobId, leaseToken } = assignment
   yield* Effect.logInfo(`job ${jobId} leased: ${assignment.input.task}`)
+
+  // How far the job has got, for the next heartbeat.
+  const progress = yield* Ref.make<ProgressReport | undefined>(undefined)
 
   // Keep the lease alive while the task runs. A heartbeat that cannot reach
   // the coordinator is tried again on the next tick. One that comes back with
   // LeaseLost ends the job here, because the coordinator has given it away.
-  const heartbeats = coordinator.heartbeat({ jobId, leaseToken }).pipe(
+  const heartbeats = Effect.gen(function* () {
+    const report = yield* Ref.get(progress)
+    yield* coordinator.heartbeat({ jobId, leaseToken, ...(report === undefined ? {} : { progress: report }) })
+  }).pipe(
     Effect.catchTag("CoordinatorUnreachable", (error) =>
       Effect.logWarning(`heartbeat for job ${jobId} failed: ${error.message}`)
     ),
@@ -52,9 +59,47 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
     Effect.forever
   )
 
+  // The job's files come through the coordinator, or straight from the
+  // bucket, and a train job's LoRA goes up the same way. A file that does not
+  // arrive whole fails the job.
+  const transferFailed = (error: { readonly message: string }) => new ModelFailed({ message: error.message })
+  const job: JobContext = {
+    jobId,
+    files: assignment.files ?? [],
+    fetch: (file) =>
+      coordinator.download(file.url, leaseToken).pipe(
+        retryUnreachable,
+        Effect.mapError(transferFailed),
+        Effect.flatMap((bytes) =>
+          Effect.gen(function* () {
+            if ((yield* digest.digestHex(Digest.sha256, bytes)) !== file.sha256) {
+              return yield* new ModelFailed({ message: `${file.name} did not arrive whole` })
+            }
+            return bytes
+          })
+        )
+      ),
+    upload: (bytes, sha256) =>
+      Effect.gen(function* () {
+        const link = yield* coordinator.uploadLink({ jobId, leaseToken, sha256, bytes: bytes.length })
+        for (const part of link.parts) {
+          yield* coordinator
+            .upload(part.url, leaseToken, bytes.subarray(part.offset, part.offset + part.length))
+            .pipe(retryUnreachable)
+        }
+        yield* Effect.logInfo(`job ${jobId}: uploaded the LoRA, ${(bytes.length / 1024 / 1024).toFixed(1)} MB`)
+      }).pipe(
+        Effect.catchTags({
+          CoordinatorUnreachable: (error) => Effect.fail(transferFailed(error)),
+          LeaseLost: () => Effect.fail(new ModelFailed({ message: "The lease was lost before the LoRA was uploaded" }))
+        })
+      ),
+    progress: (report) => Ref.set(progress, report)
+  }
+
   // A model that fails is reported, so the job fails now instead of when the
   // lease runs out.
-  const result = yield* Effect.raceFirst(tasks.run(assignment.input), heartbeats).pipe(
+  const result = yield* Effect.raceFirst(tasks.run(assignment.input, job), heartbeats).pipe(
     Effect.catchTag("ModelFailed", (error) =>
       Effect.logWarning(`job ${jobId} failed: ${error.message}`).pipe(
         Effect.andThen(coordinator.fail({ jobId, leaseToken, reason: error.message.slice(0, 2_000) })),
@@ -75,10 +120,14 @@ const runAssignment = Effect.fn("runAssignment")(function* (assignment: Assignme
       leaseToken,
       output: result.output,
       signature,
-      ...(result.image === undefined ? {} : { image: result.image })
+      ...(result.image === undefined ? {} : { image: result.image }),
+      ...(result.renders === undefined ? {} : { renders: result.renders })
     })
     .pipe(retryUnreachable)
   yield* Effect.logInfo(`job ${jobId} done, earned ${earned} credits`)
+  if (result.cleanup !== undefined) {
+    yield* result.cleanup
+  }
 })
 
 // The coordinator banned this node's key. The worker says so once and exits

@@ -51,7 +51,8 @@ test("an empty network reports nothing, with every hour of the last day", () =>
       expect(status.prices.tasks.map(({ task, price }) => [task, price])).toEqual([
         ["echo", 10],
         ["image", 50],
-        ["search", 20]
+        ["search", 20],
+        ["train", 15]
       ])
 
       // 24 hours, one after the other, ending with the hour under way.
@@ -138,7 +139,7 @@ test("the report shows nodes, jobs, credits and checks, and nothing a client ask
       expect(counts("image", "client")).toMatchObject({ queued: 1, done: 0 })
 
       // Both finished echo jobs fall in the hour under way.
-      expect(status.jobs.hourly.at(-1)?.done).toEqual({ echo: 2, image: 0, search: 0 })
+      expect(status.jobs.hourly.at(-1)?.done).toEqual({ echo: 2, image: 0, search: 0, train: 0 })
       expect(status.jobs.hourly.slice(0, -1).every((hour) => hour.done.echo === 0)).toBe(true)
 
       // The newest jobs first, with where they ran and how long it took.

@@ -13,8 +13,12 @@ export type Health = typeof Health.Type
 // What the network charges. These are the amounts that are actually held and
 // paid, not a guide.
 export const Prices = Schema.Struct({
-  // What a job of each kind costs the account that submits it.
-  tasks: Schema.Array(Schema.Struct({ task: TaskKind, price: Credits })),
+  // What a job of each kind costs the account that submits it. A train job
+  // costs its price for each step it trains.
+  tasks: Schema.Array(Schema.Struct({ task: TaskKind, price: Credits, per: Schema.Literals(["job", "step"]) })),
+  // What an image job that renders with a LoRA costs, instead of the image
+  // price.
+  loraImagePrice: Credits,
   // The share of each price the network keeps. The node gets the rest.
   feePercent: Schema.Int,
   // What a new account starts with.

@@ -3,7 +3,7 @@ import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
 import { Check, NodeStanding } from "./Checks.ts"
 import { Credits } from "./Credits.ts"
 import { JobId, NodeId } from "./Ids.ts"
-import { JobErrorCode, JobStatus, Verification } from "./Job.ts"
+import { JobErrorCode, JobProgress, JobStatus, Verification } from "./Job.ts"
 import { Prices } from "./System.ts"
 import { ModelInfo, TaskKind } from "./Task.ts"
 
@@ -79,7 +79,9 @@ export const RecentJob = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
-  error: Schema.NullOr(JobErrorCode)
+  error: Schema.NullOr(JobErrorCode),
+  // How far a train job has got.
+  progress: Schema.NullOr(JobProgress)
 })
 export type RecentJob = typeof RecentJob.Type
 

@@ -99,11 +99,12 @@ The stack is TypeScript with [Effect](https://effect.website) 4, and [Bun](https
 |---|---|---|
 | `apps/coordinator` | `@impossible-mesh/coordinator` | The coordinator. Serves the HTTP API. |
 | `apps/worker` | `@impossible-mesh/worker` | The worker (node). Connects out to the coordinator. |
+| `apps/client` | `@impossible-mesh/client` | A small command line client for [style LoRAs](#style-loras): trains a folder of images and makes images with the LoRA. |
 | `packages/protocol` | `@impossible-mesh/protocol` | The API contract, schemas and signing rules both sides share. The coordinator serves it and the worker derives a typed client from it. |
 
 ### What is built
 
-The job loop, the credits ledger, image jobs, search jobs, verification and a status dashboard, end to end. An `echo` task lets the loop be tried without a model or a search engine:
+The job loop, the credits ledger, image jobs, search jobs, verification, a status dashboard and [style LoRAs](#style-loras), end to end. An `echo` task lets the loop be tried without a model or a search engine:
 
 | Endpoint | Who calls it | What it does |
 |---|---|---|
@@ -115,6 +116,12 @@ The job loop, the credits ledger, image jobs, search jobs, verification and a st
 | `GET /jobs/:id` | a client, with its API key | Read a job: its status, its place in the queue or the node working on it, its output, a receipt with the node that ran it and what it cost, or why it failed. |
 | `POST /jobs/:id/cancel` | a client, with its API key | Cancel a job that has not finished. It fails as `cancelled` and is refunded. |
 | `GET /jobs/:id/image` | a client, with its API key | The image of a finished image job: a redirect to a download link that works for 5 minutes. 404 until the job is done. |
+| `POST /moodboards` | a client, with its API key | Make an empty moodboard to train a [style LoRA](#style-loras) on. |
+| `POST /moodboards/:id/images` | a client, with its API key | Add one image to a moodboard, with an optional caption. |
+| `GET /moodboards/:id` | a client, with its API key | A moodboard and its images. |
+| `GET /loras`, `GET /loras/:id` | a client, with its API key | The account's LoRAs, or one: its trigger word, file hash, score and verdict. |
+| `GET /loras/:id/file`, `GET /loras/:id/renders/:n` | a client, with its API key | A LoRA's file and its test renders, as a redirect to a download link or the bytes. |
+| `DELETE /loras/:id` | a client, with its API key | Delete a LoRA, its file and its test renders. |
 | `GET /network` | anyone | The nodes online in the last minute, what they run, where they stand (see [Verification](#how-results-are-checked)), and how many jobs are waiting. |
 | `GET /checks` | anyone | The last 100 checks the network made, newest first: which node, which job, passed, failed or disputed, and why in words. `?nodeId=` narrows it to one node. |
 | `GET /nodes/:id` | anyone | One node's record: its standing, strikes, checks passed and failed, jobs done and its balance. |
@@ -124,6 +131,8 @@ The job loop, the credits ledger, image jobs, search jobs, verification and a st
 | `POST /workers/heartbeat` | a worker | Keep the lease on a job while it runs. |
 | `POST /workers/result` | a worker | Hand in the output, signed, with the image for an image job. The worker is paid here. |
 | `POST /workers/fail` | a worker | Give up on a job the model could not run. It fails as `model_error` at once. |
+| `POST /workers/upload-link` | a worker | Where to upload the LoRA of a train job it holds. |
+| `GET /workers/files/:jobId/:name`, `PUT /workers/uploads/:jobId/:part` | a worker | The files of a job it holds, and its LoRA upload, when the coordinator has no bucket. Both need the job's lease token. |
 | `POST /workers/api-key` | a worker | Get an API key to the account the worker's earnings go to. |
 | `GET /health` | anyone | Liveness check. |
 
@@ -160,7 +169,8 @@ A job that fails says why in `error.code`:
 | `cancelled` | The client cancelled it. |
 | `attempts_exhausted` | Three nodes took it and each went quiet. |
 | `model_error` | The node reported that its model or search engine failed. |
-| `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes, or there are more search results than asked for. |
+| `invalid_output` | The coordinator refused the result: the image is blank, the wrong size, or not the one the output describes, there are more search results than asked for, or a LoRA is missing, not the file the output describes, or untrained. |
+| `timed_out` | A train job ran 3 times as long as its steps should take. |
 
 Every failed job is refunded. A job can also be `done` and still refunded: when a re-run shows its result was wrong, `verification` turns `failed`, `refunded` turns true and the payer gets the price back. While a job is queued, `queuePosition` says how many jobs of its kind are ahead of it. While it runs, `leasedBy` and `leasedAt` say which node has it, and `attempts` goes up when it moves to another node.
 
@@ -231,6 +241,70 @@ The output lists the results in the engine's order, best first:
 The node signs the hash of this output, so the receipt's signature covers the results. Before it accepts them, the coordinator checks that there are no more than the job asked for, that each links to an `http` or `https` page, that no page is listed twice, and that they come from the engine the job named. No results is a fair answer, since some queries match nothing.
 
 The worker searches [DuckDuckGo's page without scripts](https://html.duckduckgo.com/html/), which needs no key and no account. It asks for results from the same region on every node (`us-en`), so two nodes running one query find much the same pages, and it leaves at least 2 seconds between its queries. DuckDuckGo shows a bot check to a machine that searches a lot. When that happens, or a search fails in any other way, the job fails as `model_error` and is refunded, and the worker stops offering search for 10 minutes so it does not fail every search job in the queue. DuckDuckGo's terms forbid reselling its results. That is fine for a test network, but it has to change before credits pay out money.
+
+### Style LoRAs
+
+A client can train a style LoRA from a moodboard of 20 to 40 of its own images, then make images in that style. It is a prototype, built for one Mac mini M4 Pro with 24 GB of memory: that machine trains the LoRA and also scores it, so nothing checks one node's training against another's.
+
+The steps, as a client calls them:
+
+1. `POST /moodboards` with `{ "rights": "own" }` makes an empty moodboard. `rights` is the client's statement that it owns the images or may train on them. It is required, and it is kept with the LoRA.
+2. `POST /moodboards/:id/images` adds one image, as base64, with an optional caption: `{ "image": "...", "caption": "a cat on a wall" }`. The coordinator shrinks it to fit 1024x1024, keeps it as PNG or JPEG, and refuses a copy of an image already on the board, an image it cannot read, and a 41st image.
+3. `POST /jobs` with `{ "input": { "task": "train", "moodboard": "<id>", "steps": 500 } }`. `steps` is 200 to 1500 and is rounded to whole passes over the images, so 500 steps on 18 training images become 504. `trigger` and `seed` are optional: the trigger is the made-up word that calls up the style, such as `mshtlubew`, and the coordinator picks one when it is missing. The price is held for every step, and a moodboard can only be trained once.
+4. `GET /jobs/:id` while it runs: `progress` says the step, the steps in all and about how long is left.
+5. `GET /loras/:id` once it is done. The LoRA's id is the train job's id. `GET /loras/:id/file` downloads the `.safetensors` file, and `GET /loras/:id/renders/:n` the test images. `GET /loras` lists the account's LoRAs and `DELETE /loras/:id` deletes one, with its file and test images.
+6. `POST /jobs` with an image job that names the LoRA: `{ "task": "image", "prompt": "a harbour at dawn", "width": 1024, "height": 1024, "lora": { "id": "<id>", "scale": 0.75 } }`. `scale` is optional, 0.75 by default. It costs 80 credits and only goes to nodes that make images with LoRAs. The worker adds `, in the style of <trigger>` to the prompt, and the output says which LoRA it used: `"lora": { "sha256": "...", "scale": 0.75 }`.
+
+A moodboard, its LoRAs and the images made with them belong to the account that made them. Another account cannot read or use them.
+
+What the node does with a train job:
+
+- **It gets the images.** The coordinator holds out 4 images of the moodboard, picked by the job's seed, and trains on the rest. Each comes with a caption: the client's caption with `, in the style of <trigger>` added, or `an image in the style of <trigger>`. With a bucket, the node downloads each image through a link that works for an hour. Without one it reads them from the coordinator.
+- **It trains.** It runs `mflux-train` on FLUX.2 klein base 4B (Apache 2.0) at 512 px, rank 16, 8-bit, with gradient checkpointing and low-memory mode, the settings that ran on the M4 Pro at about 8.3 s a step and 13 GB at most. `TRAIN_CONFIG` replaces those settings with a JSON file of mflux-train's own. While the Mac trains, `caffeinate` keeps it awake. A run that is more than 2.5 times slower than expected over 20 steps is given up, since the Mac is then swapping, as it did with Docker Desktop's VM running.
+- **It reports progress.** The steps go to the coordinator with each heartbeat. A train job's lease is 2 minutes, not 30 seconds, and the heartbeats keep it.
+- **It survives a restart.** mflux-train saves a checkpoint every 100 steps in `~/.impossible-mesh/train/<job id>`. When a node loses the job, say to a restart, and gets it back, it goes on from its last checkpoint, and that does not count as another attempt. A job that has run 3 times as long as its steps should take, at 8.3 s a step, fails as `timed_out` and is refunded.
+- **It scores the LoRA.** It renders 4 fixed prompts at 512 px with the LoRA and without it, with the same seed, through the distilled klein 4B at scale 0.75. Then CLIP ViT-B/32 measures how much closer the LoRA brings the renders to the 4 held-out images (style), and how much further it takes them from their prompts (prompt likeness). If the scoring fails, the LoRA is delivered unscored.
+- **It uploads the LoRA.** The node asks `POST /workers/upload-link` for where to put it: a link into the bucket that works for an hour, or slices of 8 MB sent to the coordinator when there is no bucket. The 8 test renders go with the signed result.
+
+The coordinator then checks what came back before it pays:
+
+- The file is the size and SHA-256 the output says, and is a safetensors file of LoRA pairs whose B matrices are not all zero. mflux starts every B matrix at zero, so a LoRA that was never trained is caught from the file alone.
+- The trigger, steps and seed are the ones the job asked for, and the renders are images of the size and hash the output lists, and not blank.
+- No render made with the LoRA is a near copy of a moodboard image: 10 or fewer of 64 bits apart by perceptual hash.
+
+A file that fails is `invalid_output` and refunded. A file that passes is paid in full, and its LoRA gets a verdict that the client reads with it: `passed` when the style moved at least 0.01 towards the held-out images and prompt likeness fell by at most 0.03, `low` when it did not or a render is a near copy, and `unscored` when the node could not score it. A low verdict moves no credits, since the node that trained is the node that scored. Train jobs and images made with a LoRA are not re-run, and there is no train canary.
+
+The moodboard's images are deleted once its LoRA is trained, or a day after it was made when no train job is using it. The LoRA and its test renders stay until the client deletes them. A worker keeps the LoRAs it renders with in `~/.impossible-mesh/loras`, up to 2 GB, and deletes a train job's folder once its LoRA is delivered.
+
+#### Training a LoRA on the Mac mini
+
+On the Mac mini, with mflux installed:
+
+```sh
+WORKER_TRAIN=on bun run worker
+# training LoRAs with flux2-klein-base-4b when 16 GB are free
+```
+
+The worker offers training only when `mflux-train` is on its `PATH`, the machine has at least 24 GB, and it renders images with LoRAs. Before each poll it asks macOS how much memory is free, and asks for train jobs only when 16 GB are. The first train job downloads klein base 4B, about 16 GB. Scoring needs `torch` and `transformers`, which mflux already installs, so the worker runs the scoring script with the Python of mflux-train's own environment, or `TRAIN_PYTHON`.
+
+Then, from any machine, `bun run client` trains a folder of images:
+
+```sh
+export MESH_API_KEY=im_...
+export COORDINATOR_URL=https://coordinator-production-ca211763.up.railway.app
+
+bun run client train ./moodboard --own --steps 500
+# moodboard ...: uploading 24 images
+# train job ...: 500 steps, trigger "mshtlubew", 7500 credits held
+# 4:00:22 PM  running, step 129 of 500, about 51 min left
+# ...
+# verdict  passed: The LoRA learned the style: style +0.090 towards the held-out images, prompt likeness -0.010
+# saved the LoRA, 8 test renders and the receipt in lora-3d9e49d1
+
+bun run client image "a harbour at dawn" --lora <id> --out harbour.png
+```
+
+A `.txt` file beside an image, with the same name, is its caption. `client job <id>` watches a job that is already running, `client loras` lists the LoRAs, `client lora <id>` fetches one again and `client delete-lora <id>` deletes one.
 
 ### How results are checked
 
@@ -389,6 +463,9 @@ Settings, all environment variables:
 | `SIGNUPS_PER_DAY` | coordinator | `100` | How many accounts can be made in 24 hours in total. |
 | `IMAGE_PRICE` | coordinator | `50` | What an image job costs. |
 | `SEARCH_PRICE` | coordinator | `10` | What a search job costs. |
+| `TRAIN_STEP_PRICE` | coordinator | `15` | What each step of a train job costs. |
+| `LORA_IMAGE_PRICE` | coordinator | `80` | What an image made with a LoRA costs. |
+| `TRAIN_MIN_FREE_GB` | coordinator, worker | `16` | How much free memory a node needs to be given a train job, and to ask for one. |
 | `IMAGE_SIZES` | coordinator | `1024x1024,896x1152,1152x896,768x1344,1344x768` | The image sizes the coordinator accepts. |
 | `S3_BUCKET`, `S3_ENDPOINT`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | coordinator | none | The bucket images are kept in. Without them images are kept in Postgres, which is for local development only. |
 | `S3_REGION`, `S3_URL_STYLE` | coordinator | `auto`, `virtual` | The bucket's region, and whether its URLs put the bucket in the host name (`virtual`) or the path (`path`). |
@@ -408,6 +485,17 @@ Settings, all environment variables:
 | `WORKER_SEARCH` | worker | `auto` | `auto` searches with DuckDuckGo, `off` never does. |
 | `SEARCH_USER_AGENT` | worker | `Mozilla/5.0 (compatible; impossible-mesh-worker/0.0.0)` | What the worker tells DuckDuckGo it is. |
 | `WORKER_DEVICE` | worker | the CPU and memory | The machine as shown on receipts, such as `Apple M2 Pro, 32 GB`. |
+| `WORKER_TRAIN` | worker | `off` | `on` trains LoRAs when `mflux-train` is installed, the machine is big enough and it renders with LoRAs. |
+| `TRAIN_MIN_MEMORY_GB` | worker | `24` | The least memory a machine needs to train. |
+| `IMAGE_LORA` | worker | `auto` | Whether the worker makes images with a LoRA: `auto` on a machine with 24 GB or more, `on` or `off`. |
+| `WORKER_HOME` | worker | `~/.impossible-mesh` | Where the worker keeps train jobs' folders and the LoRAs it renders with. |
+| `TRAIN_MODEL` | worker | `flux2-klein-base-4b` | The model LoRAs are trained on. |
+| `TRAIN_CONFIG` | worker | none | A JSON file of mflux-train settings to use instead of the worker's own. The worker still sets the images, steps, seed and where the output goes. |
+| `TRAIN_SECONDS_PER_STEP` | worker | `8.3` | How long a step should take. A run more than 2.5 times slower is given up. |
+| `TRAIN_PYTHON` | worker | the Python of `mflux-train` | The Python that runs the CLIP scoring. |
+| `CLIP_MODEL` | worker | `openai/clip-vit-base-patch32` | The CLIP model that scores LoRAs. |
+| `LORA_CACHE_GB` | worker | `2` | How much space the LoRAs the worker renders with may take. |
+| `MESH_API_KEY`, `COORDINATOR_URL` | client | none, `http://localhost:8787` | The API key the client uses, and the coordinator it talks to. |
 
 ### Deployment
 
@@ -464,10 +552,12 @@ Effect 4 differs a lot from Effect 3. Its current guide ships inside the package
 - **Search source:** DuckDuckGo's page without scripts, with no key, so any worker can serve search with nothing to sign up for.
 - **Credits:** whole numbers in an append-only ledger in Postgres. The payer is charged up front, and the node is paid on delivery, less the network's fee.
 - **Verification:** canaries and a 10% sample of re-runs, compared by perceptual hash for images and by URL overlap for search. Two strikes ban a node.
+- **Style LoRAs:** trained with mflux-train on FLUX.2 klein base 4B at 512 px, on one Mac mini M4 Pro, which also scores them with CLIP. The LoRA file is checked by the coordinator, the score is shown but moves no credits, and the node is paid on delivery.
 
 ## Open decisions
 
 - **Client:** an OpenAI-compatible image endpoint so existing apps can point at the network, or a custom API only.
 - **Topology:** one coordinator for v0, and what a more decentralized version would look like later.
 - **Ban evasion:** a banned node can make a new keypair and join again on probation. It then has to pass a canary before it sees a client job, so a ban costs a cheater time and one canary, not much more. Making that costly needs something a node puts at stake, such as credits held as a deposit.
+- **Checking LoRAs:** the node that trains a LoRA also scores it, which is fine while one trusted Mac does all the training. A network of strangers would need another node to score it, and a price for a LoRA that scores low.
 - **Lazy nodes:** a node that runs fewer steps than asked, or a smaller model, makes an image that may still pass the hash. Only the timing on its receipt hints at it.

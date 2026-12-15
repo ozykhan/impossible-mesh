@@ -25,14 +25,14 @@ test("a job nobody takes before its expiry fails as expired and is refunded", ()
       const job = yield* client.jobs.submit({ payload: { input: echo("hurry"), expiresInSeconds: 900 } })
       expect(job.expiresAt).not.toBeNull()
 
-      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 0, timedOut: 0 })
       yield* expire(job.id)
 
       // A node polling before the sweep runs does not get it either.
       const node = yield* makeNode()
       expect(yield* node.poll()).toBeNull()
 
-      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 1 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 1, timedOut: 0 })
       const expired = yield* client.jobs.get({ params: { id: job.id } })
       expect(expired.status).toBe("failed")
       expect(expired.error?.code).toBe("expired")
@@ -190,7 +190,8 @@ test("the network lists the nodes online and the jobs waiting", () =>
       expect(empty.queued).toEqual([
         { task: "echo", count: 0 },
         { task: "image", count: 0 },
-        { task: "search", count: 0 }
+        { task: "search", count: 0 },
+        { task: "train", count: 0 }
       ])
       expect(empty.imageSizes).toHaveLength(2)
 
@@ -219,7 +220,8 @@ test("the network lists the nodes online and the jobs waiting", () =>
       expect(status.queued).toEqual([
         { task: "echo", count: 1 },
         { task: "image", count: 0 },
-        { task: "search", count: 0 }
+        { task: "search", count: 0 },
+        { task: "train", count: 0 }
       ])
     })
   ))
