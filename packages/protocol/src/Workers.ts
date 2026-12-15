@@ -1,7 +1,7 @@
 import { Schema } from "effect"
-import { HttpApiEndpoint, HttpApiGroup } from "effect/http-api"
+import { HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api"
 import { Credits } from "./Credits.ts"
-import { AccountId, JobId, LeaseToken, NodeId, SignatureText } from "./Ids.ts"
+import { AccountId, JobId, LeaseToken, NodeId, Sha256Hex, SignatureText } from "./Ids.ts"
 import { Capabilities, JobInput, JobOutput } from "./Task.ts"
 
 export class InvalidSignature extends Schema.TaggedError<InvalidSignature>()(
@@ -34,13 +34,36 @@ export const PollRequest = Schema.Struct({
 })
 export type PollRequest = typeof PollRequest.Type
 
+// The request header that carries the lease token when a worker fetches or
+// uploads a file through the coordinator.
+export const LeaseTokenHeader = "x-lease-token"
+
+// A file a job needs, such as a moodboard image to train on or the LoRA to
+// render with. `url` is a download link into the bucket, or a path on the
+// coordinator to fetch with the lease token in the `x-lease-token` header.
+export const AssignedFile = Schema.Struct({
+  name: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/)),
+  //   train    an image to train on
+  //   heldout  an image kept out of training, to score the LoRA against
+  //   lora     a LoRA to render with
+  role: Schema.Literals(["train", "heldout", "lora"]),
+  // For an image to train on: its caption, trigger word included.
+  caption: Schema.optional(Schema.String),
+  sha256: Sha256Hex,
+  bytes: Schema.Int,
+  url: Schema.String
+})
+export type AssignedFile = typeof AssignedFile.Type
+
 export const Assignment = Schema.Struct({
   jobId: JobId,
   leaseToken: LeaseToken,
   input: JobInput,
   leaseExpiresAt: Schema.DateTimeUtc,
   // How often to heartbeat to keep the lease.
-  heartbeatIntervalMs: Schema.Int
+  heartbeatIntervalMs: Schema.Int,
+  // The files the job needs, when it needs any.
+  files: Schema.optional(Schema.Array(AssignedFile))
 })
 export type Assignment = typeof Assignment.Type
 
@@ -49,10 +72,20 @@ export const PollResponse = Schema.Struct({
 })
 export type PollResponse = typeof PollResponse.Type
 
+// How far a long job has got, sent with heartbeats.
+export const ProgressReport = Schema.Struct({
+  step: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  of: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  secondsPerStep: Schema.optional(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)))
+})
+export type ProgressReport = typeof ProgressReport.Type
+
 export const HeartbeatRequest = Schema.Struct({
   jobId: JobId,
-  leaseToken: LeaseToken
+  leaseToken: LeaseToken,
+  progress: Schema.optional(ProgressReport)
 })
+export type HeartbeatRequest = typeof HeartbeatRequest.Type
 
 export const HeartbeatResponse = Schema.Struct({
   leaseExpiresAt: Schema.DateTimeUtc
@@ -66,9 +99,49 @@ export const ResultRequest = Schema.Struct({
   signature: SignatureText,
   // For an image job: the image's bytes, base64 encoded in the request. Their
   // SHA-256 must be the one in `output`.
-  image: Schema.optional(Schema.Uint8ArrayFromBase64)
+  image: Schema.optional(Schema.Uint8ArrayFromBase64),
+  // For a train job: the test renders, in the order the output lists them.
+  // The LoRA file itself was uploaded before.
+  renders: Schema.optional(Schema.Array(Schema.Uint8ArrayFromBase64).check(Schema.isMaxLength(16)))
 })
 export type ResultRequest = typeof ResultRequest.Type
+
+// The largest LoRA file a node may upload.
+export const MaxLoraBytes = 512 * 1024 * 1024
+
+// A node asking where to upload a train job's LoRA file.
+export const UploadLinkRequest = Schema.Struct({
+  jobId: JobId,
+  leaseToken: LeaseToken,
+  sha256: Sha256Hex,
+  bytes: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MaxLoraBytes }))
+})
+export type UploadLinkRequest = typeof UploadLinkRequest.Type
+
+// Where to PUT the file: one link into the bucket, or, when the coordinator
+// keeps files itself, several paths on the coordinator that each take a slice
+// of it, with the lease token in the `x-lease-token` header.
+export const UploadLink = Schema.Struct({
+  parts: Schema.Array(
+    Schema.Struct({
+      url: Schema.String,
+      // The slice of the file this part holds, in bytes.
+      offset: Schema.Int,
+      length: Schema.Int
+    })
+  )
+})
+export type UploadLink = typeof UploadLink.Type
+
+// The file is not one the job needs, or it is gone.
+export class FileNotFound extends Schema.TaggedError<FileNotFound>()(
+  "FileNotFound",
+  { message: Schema.String },
+  { httpApiStatus: 404 }
+) {}
+
+const fileBytes = Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array({ contentType: "application/octet-stream" }))
+const leaseHeaders = { [LeaseTokenHeader]: LeaseToken }
 
 // The coordinator refused the result: the image is blank, the wrong size, or
 // not the one the output describes. The job has been failed as
@@ -134,6 +207,27 @@ export class WorkersApi extends HttpApiGroup.make("workers")
       payload: ResultRequest,
       success: ResultResponse,
       error: [LeaseLost, InvalidSignature, InvalidOutput]
+    }),
+    // Where to upload a train job's LoRA file, before handing in the result.
+    HttpApiEndpoint.post("uploadLink", "/upload-link", {
+      payload: UploadLinkRequest,
+      success: UploadLink,
+      error: LeaseLost
+    }),
+    // A file the leased job needs, when the coordinator keeps files itself
+    // instead of in a bucket.
+    HttpApiEndpoint.get("file", "/files/:jobId/:name", {
+      params: { jobId: JobId, name: Schema.String },
+      headers: leaseHeaders,
+      success: fileBytes,
+      error: [LeaseLost, FileNotFound]
+    }),
+    // One slice of an upload, when the coordinator keeps files itself.
+    HttpApiEndpoint.put("uploadPart", "/uploads/:jobId/:part", {
+      params: { jobId: JobId, part: Schema.FiniteFromString.check(Schema.isInt()) },
+      headers: leaseHeaders,
+      payload: fileBytes,
+      error: LeaseLost
     }),
     // Give up on a job the node cannot run.
     HttpApiEndpoint.post("fail", "/fail", {

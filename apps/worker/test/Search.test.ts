@@ -139,7 +139,7 @@ test("a worker offers search, runs it, and stops offering it for a while when Du
   await Effect.runPromise(
     Effect.gen(function* () {
       const tasks = yield* Tasks
-      expect(yield* tasks.capabilities).toEqual({
+      expect(yield* tasks.capabilities).toMatchObject({
         tasks: ["echo", "search"],
         models: [{ task: "search", name: "duckduckgo" }],
         device: "Test Machine"
@@ -167,7 +167,7 @@ test("a worker offers search, runs it, and stops offering it for a while when Du
       const tasks = yield* Tasks
       const failed = yield* Effect.flip(tasks.run({ task: "search", query: "lighthouse" }))
       expect(failed._tag).toBe("ModelFailed")
-      expect(yield* tasks.capabilities).toEqual({ tasks: ["echo"], models: [], device: "Test Machine" })
+      expect(yield* tasks.capabilities).toMatchObject({ tasks: ["echo"], models: [], device: "Test Machine" })
       const resting = yield* Effect.flip(tasks.run({ task: "search", query: "lighthouse" }))
       expect(resting.message).toBe("This worker is not searching right now")
     }).pipe(Effect.provide(layer))

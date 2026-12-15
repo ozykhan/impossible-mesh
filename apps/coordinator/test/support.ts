@@ -21,17 +21,21 @@ import {
   AuthorizationLive,
   ChecksHandlers,
   JobsHandlers,
+  LorasHandlers,
+  MoodboardsHandlers,
   StatusHandlers,
   SystemHandlers,
   WorkersHandlers
 } from "../src/Http.ts"
 import { Accounts } from "../src/Accounts.ts"
+import { FileStore } from "../src/FileStore.ts"
 import { ImageStore } from "../src/ImageStore.ts"
 import { JobQueue } from "../src/JobQueue.ts"
 import { Ledger } from "../src/Ledger.ts"
 import { migrations } from "../src/Migrations.ts"
 import { ImageSettings, LedgerSettings, QueueSettings, VerificationSettings } from "../src/Settings.ts"
 import { Status } from "../src/Status.ts"
+import { Training } from "../src/Training.ts"
 import { Verification } from "../src/Verification.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
@@ -59,7 +63,8 @@ const SettingsLive = Layer.succeed(QueueSettings, {
 // rationed unless a test says so.
 export const ledgerSettings: LedgerSettings = {
   starterCredits: 100,
-  prices: { echo: 10, image: 50, search: 20 },
+  prices: { echo: 10, image: 50, search: 20, train: 15 },
+  loraImagePrice: 80,
   feePercent: 10,
   signUpWindow: Duration.hours(24),
   signUpsPerAddress: 10_000,
@@ -81,16 +86,27 @@ export const verificationSettings: VerificationSettings = {
 }
 
 const handlersLive = (verification: VerificationSettings) =>
-  Layer.mergeAll(SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers, StatusHandlers).pipe(
+  Layer.mergeAll(
+    SystemHandlers,
+    AccountsHandlers,
+    JobsHandlers,
+    MoodboardsHandlers,
+    LorasHandlers,
+    WorkersHandlers,
+    ChecksHandlers,
+    StatusHandlers
+  ).pipe(
     Layer.provideMerge(AuthorizationLive),
     // The status report is worked out afresh on every read.
     Layer.provideMerge(Status.make(Duration.zero)),
     Layer.provideMerge(JobQueue.layer),
+    Layer.provideMerge(Training.layer),
     Layer.provideMerge(Verification.layer),
     Layer.provideMerge(Accounts.layer),
     Layer.provideMerge(Ledger.layer),
     // Images are kept in the database, as on a coordinator without a bucket.
     Layer.provideMerge(ImageStore.database),
+    Layer.provideMerge(FileStore.database),
     Layer.provideMerge(SqlLive),
     Layer.provideMerge(CryptoLive),
     Layer.provideMerge(SettingsLive),
@@ -124,7 +140,16 @@ export const makeHarness = (verification: Partial<VerificationSettings> = {}) =>
 
 // A typed client wired straight to the handlers, with the same request
 // encoding, routing and response decoding as a real server.
-const makeClient = HttpApiTest.groups(MeshApi, ["system", "accounts", "jobs", "workers", "checks", "status"])
+const makeClient = HttpApiTest.groups(MeshApi, [
+  "system",
+  "accounts",
+  "jobs",
+  "moodboards",
+  "loras",
+  "workers",
+  "checks",
+  "status"
+])
 
 // Sends `apiKey` as the bearer token on every request that needs one.
 const withApiKey = (apiKey: string) =>
@@ -144,7 +169,10 @@ export const signUp = Effect.gen(function* () {
 // Empty the database, keeping the treasury account that a migration made.
 export const reset = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient
-  yield* sql`TRUNCATE ledger_entries, signups, image_blobs, images, checks, jobs, canaries, nodes`
+  yield* sql`
+    TRUNCATE ledger_entries, signups, image_blobs, images, checks, uploads, loras, moodboard_images, moodboards,
+      files, jobs, canaries, nodes
+  `
   yield* sql`DELETE FROM accounts WHERE kind <> 'treasury'`
 })
 
@@ -214,7 +242,12 @@ export const makeNode = Effect.fnUntraced(function* (
       })
     }),
     // Hand in any result for a job the node holds, signed by the node.
-    hand: Effect.fnUntraced(function* (assignment: Assignment, output: JobOutput, image?: Uint8Array) {
+    hand: Effect.fnUntraced(function* (
+      assignment: Assignment,
+      output: JobOutput,
+      image?: Uint8Array,
+      renders?: ReadonlyArray<Uint8Array>
+    ) {
       return yield* client.workers.result({
         payload: {
           jobId: assignment.jobId,
@@ -224,7 +257,8 @@ export const makeNode = Effect.fnUntraced(function* (
             privateKey,
             Signing.resultMessage(assignment.jobId, yield* Signing.hashOutput(output))
           ),
-          ...(image === undefined ? {} : { image })
+          ...(image === undefined ? {} : { image }),
+          ...(renders === undefined ? {} : { renders })
         }
       })
     }),

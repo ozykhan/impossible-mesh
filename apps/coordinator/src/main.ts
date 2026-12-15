@@ -5,6 +5,7 @@ import { HttpRouter } from "effect/http"
 import { Accounts, ClientAccountsProvisioned } from "./Accounts.ts"
 import { DashboardRoutes } from "./Dashboard.ts"
 import { ApiRoutes, Sweeper } from "./Http.ts"
+import { FileStore } from "./FileStore.ts"
 import { ImageStore } from "./ImageStore.ts"
 import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
@@ -12,10 +13,12 @@ import {
   ClientAccountsFromEnv,
   ImageSettingsFromEnv,
   LedgerSettingsFromEnv,
+  TrainSettingsFromEnv,
   VerificationSettingsFromEnv
 } from "./Settings.ts"
 import { SqlLive } from "./Sql.ts"
 import { Status } from "./Status.ts"
+import { Training } from "./Training.ts"
 import { Verification } from "./Verification.ts"
 
 const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypto).pipe(
@@ -23,13 +26,16 @@ const CryptoLive = Layer.mergeAll(Signature.layerWebCrypto, Digest.layerWebCrypt
 )
 
 // Accounts, the ledger, the job queue and its checks, all on the same
-// database, and the images in the bucket. The status report reads them all.
+// database, and the images, moodboards and LoRAs in the bucket. The status
+// report reads them all.
 const ServicesLive = Status.layer.pipe(
   Layer.provideMerge(JobQueue.layer),
+  Layer.provideMerge(Training.layer),
   Layer.provideMerge(Verification.layer),
   Layer.provideMerge(Accounts.layer),
   Layer.provideMerge(Ledger.layer),
   Layer.provideMerge(ImageStore.fromEnv),
+  Layer.provideMerge(FileStore.fromEnv),
   Layer.provide(SqlLive),
   Layer.provideMerge(CryptoLive)
 )
@@ -45,7 +51,8 @@ const HttpServerLayer = HttpRouter.serve(Layer.mergeAll(ApiRoutes, DashboardRout
       // On shutdown, give quick requests a moment to finish, then cut the
       // polls that are being held open. Workers just poll again.
       gracefulShutdownTimeout: Config.succeed(Duration.seconds(2)),
-      // The largest request is a result with an image in it, base64 encoded.
+      // The largest requests are a result with an image in it and a moodboard
+      // image, base64 encoded, and a slice of a LoRA upload.
       maxRequestBodySize: Config.succeed(20 * 1024 * 1024)
     })
   )
@@ -54,6 +61,12 @@ const HttpServerLayer = HttpRouter.serve(Layer.mergeAll(ApiRoutes, DashboardRout
 Layer.launch(
   Layer.mergeAll(HttpServerLayer, Sweeper).pipe(
     Layer.provide(ServicesLive),
-    Layer.provide([LedgerSettingsFromEnv, ImageSettingsFromEnv, VerificationSettingsFromEnv, ClientAccountsFromEnv])
+    Layer.provide([
+      LedgerSettingsFromEnv,
+      ImageSettingsFromEnv,
+      VerificationSettingsFromEnv,
+      TrainSettingsFromEnv,
+      ClientAccountsFromEnv
+    ])
   )
 ).pipe(BunRuntime.runMain)

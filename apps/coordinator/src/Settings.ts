@@ -35,8 +35,12 @@ export const QueueSettings = Context.Reference<QueueSettings>("@impossible-mesh/
 export interface LedgerSettings {
   // The credits a new account starts with.
   readonly starterCredits: number
-  // What a job of each kind costs the account that submits it.
+  // What a job of each kind costs the account that submits it. For train
+  // jobs, what each step costs.
   readonly prices: Readonly<Record<TaskKind, number>>
+  // What an image job that renders with a LoRA costs, instead of the image
+  // price.
+  readonly loraImagePrice: number
   // The share of each price the network keeps, in percent, rounded down to a
   // whole credit. The node that ran the job gets the rest.
   readonly feePercent: number
@@ -56,7 +60,8 @@ export interface LedgerSettings {
 
 const ledgerDefaults: LedgerSettings = {
   starterCredits: 1000,
-  prices: { echo: 10, image: 50, search: 10 },
+  prices: { echo: 10, image: 50, search: 10, train: 15 },
+  loraImagePrice: 80,
   feePercent: 10,
   signUpWindow: Duration.hours(24),
   signUpsPerAddress: 5,
@@ -84,8 +89,12 @@ export const LedgerSettingsFromEnv = Layer.effect(
       prices: {
         ...ledgerDefaults.prices,
         image: yield* Config.schema(Credits, "IMAGE_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.image)),
-        search: yield* Config.schema(Credits, "SEARCH_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.search))
+        search: yield* Config.schema(Credits, "SEARCH_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.search)),
+        train: yield* Config.schema(Credits, "TRAIN_STEP_PRICE").pipe(Config.withDefault(ledgerDefaults.prices.train))
       },
+      loraImagePrice: yield* Config.schema(Credits, "LORA_IMAGE_PRICE").pipe(
+        Config.withDefault(ledgerDefaults.loraImagePrice)
+      ),
       feePercent: yield* Config.schema(Percent, "FEE_PERCENT").pipe(Config.withDefault(ledgerDefaults.feePercent)),
       signUpsPerAddress: yield* Config.schema(Count, "SIGNUPS_PER_ADDRESS_PER_DAY").pipe(
         Config.withDefault(ledgerDefaults.signUpsPerAddress)
@@ -289,6 +298,73 @@ export const VerificationSettingsFromEnv = Layer.effect(
       ),
       searchMatchPercent: yield* Config.schema(Percent, "SEARCH_MATCH_PERCENT").pipe(
         Config.withDefault(verificationDefaults.searchMatchPercent)
+      )
+    }
+  })
+)
+
+export interface TrainSettings {
+  // How long a node holds a train job without a heartbeat. Longer than other
+  // jobs', so a busy machine that is slow to answer does not lose hours of
+  // training.
+  readonly leaseDuration: Duration.Duration
+  // How long one step takes on the machine training is planned for (a Mac
+  // mini M4 Pro, 24 GB, at 512 pixels, rank 16, 8-bit). A train job fails as
+  // `timed_out` when it has run `timeFactor` times as long as its steps
+  // should take, counted from when a node first took it.
+  readonly secondsPerStep: number
+  readonly timeFactor: number
+  // A node must have this much memory free, in GB, to be given a train job.
+  readonly minFreeMemoryGb: number
+  // How long the links a node gets to download a train job's images, or to
+  // upload its LoRA, work.
+  readonly linkLifetime: Duration.Duration
+  // How long a link a client gets to download a LoRA or a render works.
+  readonly clientLinkLifetime: Duration.Duration
+  // The images of a moodboard nobody trained on are deleted this long after
+  // it was made.
+  readonly moodboardRetention: Duration.Duration
+  // The largest image a client may upload to a moodboard, before it is
+  // scaled down.
+  readonly maxUploadBytes: number
+  // A render with the LoRA whose perceptual hash is within this many bits of
+  // a moodboard image counts as a copy of it.
+  readonly copyBits: number
+  // A LoRA passes when the renders with it are at least this much more like
+  // the held-out images than the renders without it (CLIP cosine similarity),
+  // and lose at most `maxPromptLoss` of their likeness to their prompts.
+  readonly minStyleGain: number
+  readonly maxPromptLoss: number
+}
+
+const trainDefaults: TrainSettings = {
+  leaseDuration: Duration.minutes(2),
+  secondsPerStep: 8.3,
+  timeFactor: 3,
+  minFreeMemoryGb: 16,
+  linkLifetime: Duration.hours(1),
+  clientLinkLifetime: Duration.minutes(5),
+  moodboardRetention: Duration.hours(24),
+  maxUploadBytes: 14 * 1024 * 1024,
+  copyBits: 10,
+  minStyleGain: 0.01,
+  maxPromptLoss: 0.03
+}
+
+export const TrainSettings = Context.Reference<TrainSettings>("@impossible-mesh/coordinator/TrainSettings", {
+  defaultValue: () => trainDefaults
+})
+
+const Gigabytes = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0))
+
+// The train settings an operator can change, read from the environment.
+export const TrainSettingsFromEnv = Layer.effect(
+  TrainSettings,
+  Effect.gen(function* () {
+    return {
+      ...trainDefaults,
+      minFreeMemoryGb: yield* Config.schema(Gigabytes, "TRAIN_MIN_FREE_GB").pipe(
+        Config.withDefault(trainDefaults.minFreeMemoryGb)
       )
     }
   })

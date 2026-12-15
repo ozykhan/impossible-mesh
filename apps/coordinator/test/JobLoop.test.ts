@@ -185,10 +185,10 @@ test("an expired lease puts the job back in the queue for another node", () =>
       if (!first) return expect(first).not.toBeNull()
 
       // A lease that is still alive is left alone.
-      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 0, expired: 0, timedOut: 0 })
 
       yield* expireLease(submitted.id)
-      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0, timedOut: 0 })
       expect((yield* client.jobs.get({ params: { id: submitted.id } })).status).toBe("queued")
 
       const second = yield* awake.poll()
@@ -230,11 +230,11 @@ test("a job fails once it has used up its attempts", () =>
       // The test settings allow two attempts.
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(submitted.id)
-      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 1, failed: 0, expired: 0, timedOut: 0 })
 
       expect(yield* node.poll()).not.toBeNull()
       yield* expireLease(submitted.id)
-      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0 })
+      expect(yield* queue.sweep).toEqual({ requeued: 0, failed: 1, expired: 0, timedOut: 0 })
 
       const failed = yield* client.jobs.get({ params: { id: submitted.id } })
       expect(failed.status).toBe("failed")

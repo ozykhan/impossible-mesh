@@ -22,7 +22,7 @@ type Check = Report["checks"]["recent"][number]
 type Hour = Report["jobs"]["hourly"][number]
 
 const refreshEvery = 5_000
-const tasks: ReadonlyArray<TaskKind> = ["echo", "image", "search"]
+const tasks: ReadonlyArray<TaskKind> = ["echo", "image", "search", "train"]
 
 // ---------------------------------------------------------------------------
 // Building the page
@@ -138,8 +138,25 @@ const errorWords: Readonly<Record<JobErrorCode, string>> = {
   cancelled: "cancelled",
   attempts_exhausted: "nodes stopped answering",
   model_error: "model error",
-  invalid_output: "invalid output"
+  invalid_output: "invalid output",
+  timed_out: "timed out"
 }
+
+// How far a train job has got: "· step 120 of 500, about 52 min left".
+const progressNote = (job: Job) => {
+  if (job.progress === null) return undefined
+  const { etaSeconds, of, step } = job.progress
+  const left =
+    etaSeconds === null || step >= of
+      ? ""
+      : etaSeconds >= 3600
+        ? `, ${(etaSeconds / 3600).toFixed(1)} h left`
+        : `, ${Math.max(1, Math.round(etaSeconds / 60))} min left`
+  return `· ${count(step)}/${count(of)} steps${left}`
+}
+
+// "15" for a job price, "15 a step" for a price per step.
+const priceText = (price: number, per: "job" | "step") => (per === "step" ? `${count(price)} a step` : count(price))
 
 const swatch = (task: TaskKind) => el("span", { class: "swatch", style: `background: var(--${task})` })
 const taskName = (task: TaskKind) => el("span", { class: "nowrap" }, swatch(task), task)
@@ -222,9 +239,9 @@ const standingMark = (standing: NodeStanding, strikes: number) => {
 const jobMark = (job: Job) => {
   switch (job.status) {
     case "queued":
-      return status("neutral", "Waiting")
+      return status("neutral", "Waiting", progressNote(job))
     case "leased":
-      return status("running", "Running")
+      return status("running", "Running", progressNote(job))
     case "failed": {
       const words = job.error === null ? undefined : errorWords[job.error]
       if (job.error === "cancelled") return status("neutral", "Cancelled")
@@ -465,7 +482,7 @@ const renderActivity = (report: Report) => {
   const holder = el("div", { class: "chart" })
   const tooltip = el("div", { class: "tooltip", hidden: "" })
   const numbersTable = table(
-    ["Hour", ["echo", "num"], ["image", "num"], ["search", "num"], ["failed", "num"]],
+    ["Hour", ["echo", "num"], ["image", "num"], ["search", "num"], ["train", "num"], ["failed", "num"]],
     [...report.jobs.hourly]
       .reverse()
       .map((hour) =>
@@ -493,7 +510,7 @@ const renderActivity = (report: Report) => {
 }
 
 const renderQueue = (report: Report) => {
-  const rows = report.prices.tasks.map(({ task, price }) => {
+  const rows = report.prices.tasks.map(({ per, price, task }) => {
     const mine = report.jobs.counts.filter((row) => row.task === task)
     return el(
       "tr",
@@ -503,7 +520,7 @@ const renderQueue = (report: Report) => {
       el("td", { class: "num" }, count(sum(mine, (row) => row.running))),
       el("td", { class: "num" }, count(sum(mine, (row) => row.doneLastDay))),
       el("td", { class: "num" }, count(sum(mine, (row) => row.failedLastDay))),
-      el("td", { class: "num" }, count(price))
+      el("td", { class: "num" }, priceText(price, per))
     )
   })
   const checks = report.jobs.counts.filter((row) => row.purpose !== "client")
@@ -519,7 +536,8 @@ const renderQueue = (report: Report) => {
       checksWaiting > 0
         ? `${plural(checksWaiting, "of the jobs waiting or running is a check", "of the jobs waiting or running are checks")}. `
         : "",
-      `Prices are in credits. The network keeps ${report.prices.feePercent}% of each and the node gets the rest.`
+      `Prices are in credits. An image in the style of a LoRA costs ${count(report.prices.loraImagePrice)}. ` +
+        `The network keeps ${report.prices.feePercent}% of each and the node gets the rest.`
     )
   )
 }
@@ -650,7 +668,7 @@ const renderCredits = (report: Report) => {
           ? `${plural(credits.clients, "client app holds", "client apps hold")} ${count(credits.clientBalances)}, `
           : "") +
         `nodes hold ${count(credits.nodeBalances)}, and the treasury holds ${count(credits.treasury)} (fees in, canaries out). `,
-      `Prices: ${report.prices.tasks.map(({ task, price }) => `${task} ${count(price)}`).join(", ")}. New accounts start with ${count(report.prices.starterCredits)}.`
+      `Prices: ${report.prices.tasks.map(({ per, price, task }) => `${task} ${priceText(price, per)}`).join(", ")}. New accounts start with ${count(report.prices.starterCredits)}.`
     )
   )
 }

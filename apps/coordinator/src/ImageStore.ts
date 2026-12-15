@@ -1,7 +1,7 @@
 import type { ImageMime, JobId } from "@impossible-mesh/protocol"
-import { S3Client } from "bun"
-import { Config, Context, Duration, Effect, Layer, Option, Redacted, Schema } from "effect"
+import { Context, Duration, Effect, Layer, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { type BucketOptions, bucketOptionsFromEnv, makeS3Client } from "./Bucket.ts"
 import { ImageSettings } from "./Settings.ts"
 
 export class ImageStoreError extends Schema.TaggedError<ImageStoreError>()("ImageStoreError", {
@@ -60,32 +60,12 @@ export class ImageStore extends Context.Service<
   // coordinator holds the bucket's keys: workers hand images to the
   // coordinator and clients download them through short-lived links, so
   // neither ever sees the keys.
-  static readonly bucket = (options: {
-    readonly bucket: string
-    readonly accessKeyId: string
-    readonly secretAccessKey: string
-    readonly endpoint: string
-    readonly region: string
-    readonly virtualHostedStyle: boolean
-  }) =>
+  static readonly bucket = (options: BucketOptions) =>
     Layer.effect(
       ImageStore,
       Effect.gen(function* () {
-        // With virtual-hosted-style URLs the bucket is part of the host name,
-        // and Bun expects it in the endpoint.
-        const endpoint = new URL(options.endpoint)
-        if (options.virtualHostedStyle) {
-          endpoint.hostname = `${options.bucket}.${endpoint.hostname}`
-        }
-        const client = new S3Client({
-          bucket: options.bucket,
-          accessKeyId: options.accessKeyId,
-          secretAccessKey: options.secretAccessKey,
-          endpoint: endpoint.origin,
-          region: options.region,
-          virtualHostedStyle: options.virtualHostedStyle
-        })
-        yield* Effect.logInfo(`keeping images in the bucket ${options.bucket} at ${endpoint.origin}`)
+        const { client, origin } = makeS3Client(options)
+        yield* Effect.logInfo(`keeping images in the bucket ${options.bucket} at ${origin}`)
         const key = (jobId: JobId) => `images/${jobId}`
         const attempt = <A>(message: string, run: () => Promise<A>) =>
           Effect.tryPromise({ try: run, catch: (cause) => new ImageStoreError({ message, cause }) })
@@ -107,27 +87,17 @@ export class ImageStore extends Context.Service<
     )
 
   // The bucket named by the S3_* variables, or the database when they are not
-  // set. On Railway, point them at the bucket's own variables:
-  // S3_BUCKET=${{Bucket.BUCKET}}, S3_ENDPOINT=${{Bucket.ENDPOINT}} and so on.
+  // set.
   static readonly fromEnv = Layer.unwrap(
     Effect.gen(function* () {
-      const bucket = yield* Config.option(Config.NonEmptyString("S3_BUCKET"))
+      const bucket = yield* bucketOptionsFromEnv
       if (Option.isNone(bucket)) {
         yield* Effect.logWarning(
           "S3_BUCKET is not set, so images are kept in the database. Use a bucket in production."
         )
         return ImageStore.database
       }
-      return ImageStore.bucket({
-        bucket: bucket.value,
-        accessKeyId: yield* Config.NonEmptyString("S3_ACCESS_KEY_ID"),
-        secretAccessKey: yield* Config.Redacted("S3_SECRET_ACCESS_KEY").pipe(Config.map(Redacted.value)),
-        endpoint: yield* Config.NonEmptyString("S3_ENDPOINT"),
-        region: yield* Config.NonEmptyString("S3_REGION").pipe(Config.withDefault("auto")),
-        virtualHostedStyle:
-          (yield* Config.Literals(["virtual", "path"], "S3_URL_STYLE").pipe(Config.withDefault("virtual"))) ===
-          "virtual"
-      })
+      return ImageStore.bucket(bucket.value)
     })
   )
 }

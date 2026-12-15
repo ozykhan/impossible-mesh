@@ -26,7 +26,14 @@ export const SearchFingerprint = Schema.Struct({
   urls: Schema.Array(Schema.String)
 })
 
-export const Fingerprint = Schema.Union([EchoFingerprint, ImageFingerprint, SearchFingerprint])
+// A LoRA is never trained twice to compare, so its fingerprint only names the
+// file.
+export const TrainFingerprint = Schema.Struct({
+  task: Schema.Literal("train"),
+  sha256: Schema.String
+})
+
+export const Fingerprint = Schema.Union([EchoFingerprint, ImageFingerprint, SearchFingerprint, TrainFingerprint])
 export type Fingerprint = typeof Fingerprint.Type
 
 export const decodeFingerprint = Schema.decodeUnknownEffect(Fingerprint)
@@ -42,7 +49,13 @@ export type SearchFact = typeof SearchFact.Type
 
 // What a canary's result is judged against: a known answer, or the result two
 // nodes agreed on.
-export const Expected = Schema.Union([EchoFingerprint, ImageFingerprint, SearchFingerprint, SearchFact])
+export const Expected = Schema.Union([
+  EchoFingerprint,
+  ImageFingerprint,
+  SearchFingerprint,
+  TrainFingerprint,
+  SearchFact
+])
 export type Expected = typeof Expected.Type
 
 export const decodeExpected = Schema.decodeUnknownEffect(Expected)
@@ -152,6 +165,8 @@ export const fingerprintOf = (
         engine: output.engine,
         urls: output.results.map((result) => result.url)
       })
+    case "train":
+      return Effect.succeed({ task: "train", sha256: output.lora.sha256 })
   }
 }
 
@@ -234,6 +249,11 @@ export const compare = (result: Fingerprint, reference: Fingerprint, tolerance: 
         agree,
         detail: `${shared} of ${shorter} results are also in the reference, ${agree ? "at least" : "under"} the ${tolerance.searchMatchPercent}% needed`
       }
+    }
+    case "train": {
+      if (reference.task !== "train") return mismatch
+      const agree = result.sha256 === reference.sha256
+      return { agree, detail: agree ? "The LoRA file is identical" : "The LoRA file differs" }
     }
   }
 }

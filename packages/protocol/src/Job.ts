@@ -13,12 +13,14 @@ export type JobStatus = typeof JobStatus.Type
 //   attempts_exhausted  its lease ran out on every attempt
 //   model_error         the node reported that the model failed
 //   invalid_output      the coordinator refused the result: blank, the wrong size, or a hash that does not match
+//   timed_out           a train job ran far longer than its steps should take
 export const JobErrorCode = Schema.Literals([
   "expired",
   "cancelled",
   "attempts_exhausted",
   "model_error",
-  "invalid_output"
+  "invalid_output",
+  "timed_out"
 ])
 export type JobErrorCode = typeof JobErrorCode.Type
 
@@ -45,6 +47,17 @@ export const Receipt = Schema.Struct({
   fee: Credits
 })
 export type Receipt = typeof Receipt.Type
+
+// How far a long job has got, as its node last reported. Only train jobs
+// report it.
+export const JobProgress = Schema.Struct({
+  step: Schema.Int,
+  of: Schema.Int,
+  // How long the rest should take at the pace so far, when the node knows.
+  etaSeconds: Schema.NullOr(Schema.Int),
+  updatedAt: Schema.DateTimeUtc
+})
+export type JobProgress = typeof JobProgress.Type
 
 // Whether a finished job's result was checked against another node's:
 //   unchecked  it was not picked for a check, or no other node was around to check it
@@ -84,6 +97,8 @@ export const Job = Schema.Struct({
   receipt: Schema.NullOr(Receipt),
   verification: Verification,
   // Why the job failed, when it did.
-  error: Schema.NullOr(JobError)
+  error: Schema.NullOr(JobError),
+  // How far a train job has got. It stays after the job ends.
+  progress: Schema.NullOr(JobProgress)
 })
 export type Job = typeof Job.Type

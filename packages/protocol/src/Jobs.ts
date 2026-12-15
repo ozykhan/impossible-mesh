@@ -56,6 +56,15 @@ export class UnsupportedImageSize extends Schema.TaggedError<UnsupportedImageSiz
   { httpApiStatus: 400 }
 ) {}
 
+// The job cannot run as asked: a train job's moodboard is not the account's,
+// has too few images or is already being trained on, or an image job names a
+// LoRA the account does not have. Nothing was queued and nothing was charged.
+export class JobRefused extends Schema.TaggedError<JobRefused>()(
+  "JobRefused",
+  { message: Schema.String },
+  { httpApiStatus: 400 }
+) {}
+
 // The job has no image to fetch: it is not an image job, it is not done yet,
 // or its image has been deleted (images are kept for a day).
 export class ImageNotFound extends Schema.TaggedError<ImageNotFound>()(
@@ -74,7 +83,7 @@ export class JobsApi extends HttpApiGroup.make("jobs")
     HttpApiEndpoint.post("submit", "/", {
       payload: SubmitJob,
       success: Job,
-      error: [InsufficientCredits, UnsupportedImageSize]
+      error: [InsufficientCredits, UnsupportedImageSize, JobRefused]
     }),
     HttpApiEndpoint.get("get", "/:id", { params: { id: JobId }, success: Job, error: JobNotFound }),
     // Fails a job that is queued or running as `cancelled` and refunds it. A

@@ -305,5 +305,99 @@ export const migrations = Migrator.fromRecord({
       ALTER TABLE ledger_entries ADD CONSTRAINT ledger_entries_kind_check
         CHECK (kind IN ('faucet', 'grant', 'hold', 'earn', 'fee', 'refund', 'slash'))
     `
+  }),
+
+  "0007_train_lane": Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient
+
+    // Train jobs: how far one has got, which node had it last (that node
+    // resumes from its own checkpoints without using up an attempt), when a
+    // node first took it (its time limit counts from then), and a train job
+    // that runs far too long fails as timed_out.
+    yield* sql`ALTER TABLE jobs DROP CONSTRAINT jobs_error_code_check`
+    yield* sql`
+      ALTER TABLE jobs
+        ADD CONSTRAINT jobs_error_code_check CHECK (
+          error_code IN ('expired', 'cancelled', 'attempts_exhausted', 'model_error', 'invalid_output', 'timed_out')
+        ),
+        ADD COLUMN progress jsonb,
+        ADD COLUMN previous_node text REFERENCES nodes (id),
+        ADD COLUMN first_leased_at timestamptz
+    `
+
+    // Files of the train lane, for a coordinator that runs without a bucket.
+    yield* sql`
+      CREATE TABLE files (
+        key text PRIMARY KEY,
+        mime text NOT NULL,
+        data bytea NOT NULL,
+        stored_at timestamptz NOT NULL
+      )
+    `
+
+    // A moodboard and its images. A train job claims it; another may claim it
+    // only once that job has failed.
+    yield* sql`
+      CREATE TABLE moodboards (
+        id uuid PRIMARY KEY,
+        account_id uuid NOT NULL REFERENCES accounts (id),
+        name text,
+        rights text NOT NULL CHECK (rights = 'own'),
+        created_at timestamptz NOT NULL,
+        job_id uuid REFERENCES jobs (id),
+        images_deleted_at timestamptz
+      )
+    `
+    yield* sql`CREATE INDEX moodboards_kept ON moodboards (created_at) WHERE images_deleted_at IS NULL`
+    yield* sql`
+      CREATE TABLE moodboard_images (
+        moodboard_id uuid NOT NULL REFERENCES moodboards (id),
+        n integer NOT NULL,
+        sha256 text NOT NULL,
+        mime text NOT NULL,
+        width integer NOT NULL,
+        height integer NOT NULL,
+        bytes integer NOT NULL,
+        caption text,
+        phash text NOT NULL,
+        PRIMARY KEY (moodboard_id, n)
+      )
+    `
+
+    // A LoRA a train job delivered. Its id is the job's.
+    yield* sql`
+      CREATE TABLE loras (
+        id uuid PRIMARY KEY REFERENCES jobs (id),
+        account_id uuid NOT NULL REFERENCES accounts (id),
+        moodboard_id uuid NOT NULL REFERENCES moodboards (id),
+        trigger text NOT NULL UNIQUE,
+        base_model text NOT NULL,
+        sha256 text NOT NULL,
+        bytes integer NOT NULL,
+        rank integer NOT NULL,
+        steps integer NOT NULL,
+        images integer NOT NULL,
+        rights text NOT NULL,
+        score jsonb,
+        nearest_board_bits integer,
+        verdict text NOT NULL CHECK (verdict IN ('passed', 'low', 'unscored')),
+        verdict_detail text NOT NULL,
+        renders jsonb NOT NULL,
+        created_at timestamptz NOT NULL,
+        deleted_at timestamptz
+      )
+    `
+    yield* sql`CREATE INDEX loras_account ON loras (account_id, created_at)`
+
+    // LoRA uploads under way. Once their job ends, the slices a coordinator
+    // without a bucket kept are deleted, and so is the file of a job that
+    // failed.
+    yield* sql`
+      CREATE TABLE uploads (
+        job_id uuid PRIMARY KEY REFERENCES jobs (id),
+        bytes integer NOT NULL,
+        created_at timestamptz NOT NULL
+      )
+    `
   })
 })

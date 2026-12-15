@@ -1,11 +1,12 @@
 import { Schema } from "effect"
-import { Sha256Hex } from "./Ids.ts"
+import { JobId, MoodboardId, Sha256Hex } from "./Ids.ts"
 
 // The kinds of work the network can do. "echo" is a stand-in that returns its
 // text, optionally after a delay, so the whole job loop can be exercised
 // without a model. "image" makes a picture from a text prompt. "search"
-// searches the web and returns a list of results.
-export const TaskKind = Schema.Literals(["echo", "image", "search"])
+// searches the web and returns a list of results. "train" trains a style LoRA
+// on a moodboard, which image jobs can then render with.
+export const TaskKind = Schema.Literals(["echo", "image", "search", "train"])
 export type TaskKind = typeof TaskKind.Type
 
 export const EchoInput = Schema.Struct({
@@ -33,6 +34,27 @@ export type ImageSize = typeof ImageSize.Type
 
 export const MaxSeed = 4_294_967_295
 
+// The word a LoRA is trained to answer to. Its captions end with "in the style
+// of <trigger>", and so does every prompt rendered with it.
+export const LoraTrigger = Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9]{3,31}$/))
+export type LoraTrigger = typeof LoraTrigger.Type
+
+// How strongly a LoRA is applied when rendering.
+export const LoraScale = Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: 2 }))
+
+export const LoraDefaultScale = 0.75
+
+// An image job that renders in the style of a LoRA the account trained.
+export const ImageLora = Schema.Struct({
+  // The LoRA, named by the id of the train job that made it.
+  id: JobId,
+  // When missing, the coordinator stores the default (0.75) in the input.
+  scale: Schema.optional(LoraScale),
+  // Filled in by the coordinator from the LoRA. A client does not set it.
+  trigger: Schema.optional(LoraTrigger)
+})
+export type ImageLora = typeof ImageLora.Type
+
 export const ImageInput = Schema.Struct({
   task: Schema.Literal("image"),
   prompt: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2_000)),
@@ -48,7 +70,10 @@ export const ImageInput = Schema.Struct({
   // model. Otherwise only nodes that list this model do.
   model: Schema.optional(Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200))),
   // When missing, the node uses its model's usual number of steps.
-  steps: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 })))
+  steps: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 50 }))),
+  // Render in the style of a LoRA. Only nodes whose image model can load a
+  // LoRA take the job, and it costs more than a plain image.
+  lora: Schema.optional(ImageLora)
 })
 export type ImageInput = typeof ImageInput.Type
 
@@ -77,6 +102,9 @@ export const ImageOutput = Schema.Struct({
   // differently make slightly different images from the same seed, so checks
   // report it next to how far apart two images are.
   quantize: Schema.optional(Schema.Int),
+  // The LoRA the image was rendered with, when the job named one: the SHA-256
+  // of its file and the scale it was applied at.
+  lora: Schema.optional(Schema.Struct({ sha256: Sha256Hex, scale: Schema.Finite })),
   // How long the model took on the node, without the queue or the upload.
   ms: Schema.Int
 })
@@ -122,10 +150,89 @@ export const SearchOutput = Schema.Struct({
 })
 export type SearchOutput = typeof SearchOutput.Type
 
-export const JobInput = Schema.Union([EchoInput, ImageInput, SearchInput])
+// How long a LoRA trains, in steps. One step is one image of the moodboard.
+export const TrainMinSteps = 200
+export const TrainMaxSteps = 1500
+export const TrainDefaultSteps = 500
+
+// Train a style LoRA on a moodboard the account uploaded. The node trains it,
+// renders a few test images with and without it to score it, uploads the
+// LoRA file and hands in this output.
+export const TrainInput = Schema.Struct({
+  task: Schema.Literal("train"),
+  moodboard: MoodboardId,
+  // How long to train. The coordinator rounds it to whole passes over the
+  // training images and stores the result in the input before the job is
+  // queued. When missing, about 500.
+  steps: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: TrainMinSteps, maximum: TrainMaxSteps }))),
+  // Filled in by the coordinator: a word no other LoRA uses.
+  trigger: Schema.optional(LoraTrigger),
+  // Filled in by the coordinator when missing.
+  seed: Schema.optional(Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MaxSeed })))
+})
+export type TrainInput = typeof TrainInput.Type
+
+// How well a LoRA learned the moodboard's style, measured with CLIP on the
+// node that trained it. The same prompts are rendered with and without the
+// LoRA, and compared with the images that were held out of training and with
+// the prompts.
+export const LoraScore = Schema.Struct({
+  // The CLIP model that measured it.
+  model: Schema.String,
+  // The average cosine similarity of the renders to the held-out images.
+  styleWith: Schema.Finite,
+  styleWithout: Schema.Finite,
+  // The average cosine similarity of the renders to their prompts. A LoRA
+  // that drowns the prompt scores lower with than without.
+  promptWith: Schema.Finite,
+  promptWithout: Schema.Finite
+})
+export type LoraScore = typeof LoraScore.Type
+
+// One of the test images a train job renders to score its LoRA. Their bytes
+// are handed in with the result, in this order.
+export const TrainRender = Schema.Struct({
+  prompt: Schema.String,
+  // Whether it was rendered with the new LoRA.
+  lora: Schema.Boolean,
+  seed: Schema.Int,
+  sha256: Sha256Hex,
+  mime: ImageMime,
+  width: Schema.Int,
+  height: Schema.Int,
+  bytes: Schema.Int
+})
+export type TrainRender = typeof TrainRender.Type
+
+export const TrainOutput = Schema.Struct({
+  task: Schema.Literal("train"),
+  // The LoRA file, which the node uploaded before handing in the result.
+  lora: Schema.Struct({
+    sha256: Sha256Hex,
+    bytes: Schema.Int,
+    rank: Schema.Int
+  }),
+  // The model the LoRA was trained on, and the one it was test rendered with.
+  baseModel: Schema.String,
+  renderModel: Schema.String,
+  trigger: LoraTrigger,
+  steps: Schema.Int,
+  seed: Schema.Int,
+  // The side of the square the training images were scaled to, in pixels.
+  resolution: Schema.Int,
+  renders: Schema.Array(TrainRender).check(Schema.isMaxLength(16)),
+  // Null when the node could not run CLIP. The LoRA is still delivered.
+  score: Schema.NullOr(LoraScore),
+  // How long training and scoring took on the node, over all its attempts.
+  trainMs: Schema.Int,
+  scoreMs: Schema.Int
+})
+export type TrainOutput = typeof TrainOutput.Type
+
+export const JobInput = Schema.Union([EchoInput, ImageInput, SearchInput, TrainInput])
 export type JobInput = typeof JobInput.Type
 
-export const JobOutput = Schema.Union([EchoOutput, ImageOutput, SearchOutput])
+export const JobOutput = Schema.Union([EchoOutput, ImageOutput, SearchOutput, TrainOutput])
 export type JobOutput = typeof JobOutput.Type
 
 // A model a node can run, and for images the sizes it can make. For search,
@@ -133,7 +240,10 @@ export type JobOutput = typeof JobOutput.Type
 export const ModelInfo = Schema.Struct({
   task: TaskKind,
   name: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
-  sizes: Schema.optional(Schema.Array(ImageSize).check(Schema.isMaxLength(50)))
+  sizes: Schema.optional(Schema.Array(ImageSize).check(Schema.isMaxLength(50))),
+  // For images: whether the model can render with a LoRA. Loading one takes
+  // memory a small machine may not have.
+  lora: Schema.optional(Schema.Boolean)
 })
 export type ModelInfo = typeof ModelInfo.Type
 
@@ -145,6 +255,10 @@ export const Capabilities = Schema.Struct({
   tasks: Schema.Array(TaskKind),
   models: Schema.optional(Schema.Array(ModelInfo).check(Schema.isMaxLength(20))),
   // The machine, as shown on receipts: "Apple M2 Pro, 32 GB".
-  device: Schema.optional(Schema.String.check(Schema.isMaxLength(200)))
+  device: Schema.optional(Schema.String.check(Schema.isMaxLength(200))),
+  // The machine's memory, and how much of it was free when the node asked
+  // for work, in GB. Training only goes to a node with enough free.
+  memoryGb: Schema.optional(Schema.Finite),
+  freeMemoryGb: Schema.optional(Schema.Finite)
 })
 export type Capabilities = typeof Capabilities.Type

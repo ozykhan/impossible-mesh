@@ -16,6 +16,7 @@ import {
 } from "@impossible-mesh/protocol"
 import { Config, Context, DateTime, Duration, Effect, Layer, Option, Schema } from "effect"
 import { SqlClient } from "effect/sql"
+import { ProgressRow, progressOf } from "./JobQueue.ts"
 import { LedgerSettings, QueueSettings } from "./Settings.ts"
 import { Verification } from "./Verification.ts"
 
@@ -68,7 +69,8 @@ const RecentJobRow = Schema.Struct({
   created_at: Schema.DateTimeUtcFromDate,
   leased_at: Schema.NullOr(Schema.DateTimeUtcFromDate),
   completed_at: Schema.NullOr(Schema.DateTimeUtcFromDate),
-  error_code: Schema.NullOr(JobErrorCode)
+  error_code: Schema.NullOr(JobErrorCode),
+  progress: Schema.NullOr(ProgressRow)
 })
 
 const decodeNodes = Schema.decodeUnknownEffect(Schema.Array(NodeRow))
@@ -204,7 +206,7 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
             const done = (task: TaskKind) => inHour.find((row) => row.task === task)?.done ?? 0
             return {
               hour: DateTime.makeUnsafe(start),
-              done: { echo: done("echo"), image: done("image"), search: done("search") },
+              done: { echo: done("echo"), image: done("image"), search: done("search"), train: done("train") },
               failed: inHour.reduce((sum, row) => sum + row.failed, 0)
             }
           })
@@ -213,7 +215,7 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
         const recentJobs = Effect.gen(function* () {
           const rows = yield* sql`
             SELECT id, task, purpose, status, verification, COALESCE(completed_by, leased_by) AS node_id,
-              completed_device AS device, price, created_at, leased_at, completed_at, error_code
+              completed_device AS device, price, created_at, leased_at, completed_at, error_code, progress
             FROM jobs
             ORDER BY created_at DESC, id DESC
             LIMIT ${jobsShown}
@@ -231,7 +233,8 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
             // A job that went back in the queue keeps no start.
             startedAt: row.leased_at,
             completedAt: row.completed_at,
-            error: row.error_code
+            error: row.error_code,
+            progress: progressOf(row.progress)
           }))
         })
 
@@ -297,7 +300,12 @@ export class Status extends Context.Service<Status, { readonly report: Effect.Ef
             credits: creditSummary,
             checks: { lastDay, recent: checks.slice(0, checksShown) },
             prices: {
-              tasks: TaskKind.literals.map((task) => ({ task, price: ledgerSettings.prices[task] })),
+              tasks: TaskKind.literals.map((task) => ({
+                task,
+                price: ledgerSettings.prices[task],
+                per: task === "train" ? ("step" as const) : ("job" as const)
+              })),
+              loraImagePrice: ledgerSettings.loraImagePrice,
               feePercent: ledgerSettings.feePercent,
               starterCredits: ledgerSettings.starterCredits
             }

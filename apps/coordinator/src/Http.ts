@@ -2,6 +2,7 @@ import {
   Authorization,
   CurrentAccount,
   InvalidSignature,
+  LeaseTokenHeader,
   MeshApi,
   NodeBanned,
   type NodeId,
@@ -18,6 +19,7 @@ import { JobQueue } from "./JobQueue.ts"
 import { Ledger } from "./Ledger.ts"
 import { LedgerSettings, QueueSettings } from "./Settings.ts"
 import { Status } from "./Status.ts"
+import { type StoredFile, Training } from "./Training.ts"
 import { Verification } from "./Verification.ts"
 
 export const SystemHandlers = HttpApiBuilder.group(
@@ -30,7 +32,12 @@ export const SystemHandlers = HttpApiBuilder.group(
       prices: Effect.fn(function* () {
         const settings = yield* LedgerSettings
         return {
-          tasks: TaskKind.literals.map((task) => ({ task, price: settings.prices[task] })),
+          tasks: TaskKind.literals.map((task) => ({
+            task,
+            price: settings.prices[task],
+            per: task === "train" ? ("step" as const) : ("job" as const)
+          })),
+          loraImagePrice: settings.loraImagePrice,
           feePercent: settings.feePercent,
           starterCredits: settings.starterCredits
         }
@@ -131,11 +138,76 @@ export const JobsHandlers = HttpApiBuilder.group(
   })
 )
 
+// A moodboard's images, uploaded one at a time.
+export const MoodboardsHandlers = HttpApiBuilder.group(
+  MeshApi,
+  "moodboards",
+  Effect.fn(function* (handlers) {
+    const training = yield* Training
+    return handlers.handleAll({
+      create: Effect.fn(function* ({ payload }) {
+        const account = yield* CurrentAccount
+        return yield* training.createMoodboard(account.id, payload)
+      }),
+      addImage: Effect.fn(function* ({ params, payload }) {
+        const account = yield* CurrentAccount
+        return yield* training.addImage(account.id, params.id, payload)
+      }),
+      get: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        return yield* training.moodboard(account.id, params.id)
+      })
+    })
+  })
+)
+
+// The bytes when the coordinator keeps them itself, otherwise a redirect to a
+// short-lived link into the bucket.
+const fileResponse = (file: StoredFile & { readonly mime: string }) => {
+  const headers = { "cache-control": "private, no-store" }
+  return file._tag === "Bytes"
+    ? HttpServerResponse.uint8Array(file.bytes, { contentType: file.mime, headers })
+    : HttpServerResponse.redirect(file.url, { status: 302, headers })
+}
+
+// An account's LoRAs.
+export const LorasHandlers = HttpApiBuilder.group(
+  MeshApi,
+  "loras",
+  Effect.fn(function* (handlers) {
+    const training = yield* Training
+    return handlers.handleAll({
+      list: Effect.fn(function* () {
+        const account = yield* CurrentAccount
+        return { loras: yield* training.loras(account.id) }
+      }),
+      get: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        return yield* training.lora(account.id, params.id)
+      }),
+      delete: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        yield* training.deleteLora(account.id, params.id)
+      }),
+      file: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        const file = yield* training.loraFile(account.id, params.id)
+        return fileResponse({ ...file, mime: "application/octet-stream" })
+      }),
+      render: Effect.fn(function* ({ params }) {
+        const account = yield* CurrentAccount
+        return fileResponse(yield* training.loraRender(account.id, params.id, params.n))
+      })
+    })
+  })
+)
+
 export const WorkersHandlers = HttpApiBuilder.group(
   MeshApi,
   "workers",
   Effect.fn(function* (handlers) {
     const queue = yield* JobQueue
+    const training = yield* Training
     const accounts = yield* Accounts
     const verification = yield* Verification
     const signer = yield* Signature.Signature
@@ -193,11 +265,22 @@ export const WorkersHandlers = HttpApiBuilder.group(
         }
       }),
       heartbeat: Effect.fn(function* ({ payload }) {
-        const leaseExpiresAt = yield* queue.heartbeat(payload.jobId, payload.leaseToken)
+        const leaseExpiresAt = yield* queue.heartbeat(payload.jobId, payload.leaseToken, payload.progress)
         return { leaseExpiresAt }
       }),
       result: ({ payload }) =>
-        queue.complete(payload.jobId, payload.leaseToken, payload.output, payload.signature, payload.image),
+        queue.complete(
+          payload.jobId,
+          payload.leaseToken,
+          payload.output,
+          payload.signature,
+          payload.image,
+          payload.renders
+        ),
+      uploadLink: ({ payload }) => training.uploadLink(payload),
+      file: ({ headers, params }) => training.file(params.jobId, headers[LeaseTokenHeader], params.name),
+      uploadPart: ({ headers, params, payload }) =>
+        training.uploadPart(params.jobId, headers[LeaseTokenHeader], params.part, payload),
       fail: ({ payload }) => queue.fail(payload.jobId, payload.leaseToken, payload.reason),
       apiKey: Effect.fn(function* ({ payload }) {
         yield* verifyFresh(payload, Signing.apiKeyMessage)
@@ -239,7 +322,16 @@ export const StatusHandlers = HttpApiBuilder.group(
 export const ApiRoutes = HttpApiBuilder.layer(MeshApi, {
   openapiPath: "/openapi.json"
 }).pipe(
-  Layer.provide([SystemHandlers, AccountsHandlers, JobsHandlers, WorkersHandlers, ChecksHandlers, StatusHandlers]),
+  Layer.provide([
+    SystemHandlers,
+    AccountsHandlers,
+    JobsHandlers,
+    MoodboardsHandlers,
+    LorasHandlers,
+    WorkersHandlers,
+    ChecksHandlers,
+    StatusHandlers
+  ]),
   Layer.provide(AuthorizationLive)
 )
 
@@ -250,6 +342,7 @@ export const Sweeper = Layer.effectDiscard(
   Effect.gen(function* () {
     const queue = yield* JobQueue
     const verification = yield* Verification
+    const training = yield* Training
     const settings = yield* QueueSettings
     yield* queue.sweep.pipe(
       Effect.tap(({ expired, failed, requeued }) =>
@@ -259,12 +352,20 @@ export const Sweeper = Layer.effectDiscard(
             )
           : Effect.void
       ),
+      Effect.tap(({ timedOut }) => (timedOut > 0 ? Effect.logInfo(`${timedOut} train job(s) timed out`) : Effect.void)),
       Effect.repeat(Schedule.spaced(settings.sweepInterval)),
       Effect.forkScoped
     )
     yield* verification.sweep.pipe(Effect.repeat(Schedule.spaced(settings.sweepInterval)), Effect.forkScoped)
     yield* queue.purgeImages.pipe(
       Effect.tap((purged) => (purged > 0 ? Effect.logInfo(`deleted ${purged} old image(s)`) : Effect.void)),
+      Effect.repeat(Schedule.spaced(Duration.minutes(1))),
+      Effect.forkScoped
+    )
+    yield* training.purge.pipe(
+      Effect.tap((purged) =>
+        purged > 0 ? Effect.logInfo(`deleted ${purged} moodboard and upload file(s)`) : Effect.void
+      ),
       Effect.repeat(Schedule.spaced(Duration.minutes(1))),
       Effect.forkScoped
     )

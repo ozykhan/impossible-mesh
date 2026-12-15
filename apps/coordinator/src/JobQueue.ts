@@ -15,9 +15,11 @@ import {
   JobInput,
   JobNotFound,
   JobOutput,
+  JobRefused,
   JobStatus,
   type LeaseToken,
   LeaseLost,
+  type ProgressReport,
   ModelInfo,
   NetworkStatus,
   NodeId,
@@ -30,6 +32,7 @@ import {
   Signing,
   type SubmitJob,
   TaskKind,
+  type TrainOutput,
   UnsupportedImageSize,
   Verification as VerificationStatus
 } from "@impossible-mesh/protocol"
@@ -42,8 +45,29 @@ import { fingerprintOf } from "./Fingerprint.ts"
 import { ImageStore, type StoredImage } from "./ImageStore.ts"
 import { Ledger } from "./Ledger.ts"
 import { TREASURY_ACCOUNT_ID } from "./Migrations.ts"
-import { ImageSettings, LedgerSettings, QueueSettings } from "./Settings.ts"
+import { ImageSettings, LedgerSettings, QueueSettings, TrainSettings } from "./Settings.ts"
+import { type CheckedLora, Training } from "./Training.ts"
 import { Verification } from "./Verification.ts"
+
+// How far a train job has got, as kept in the database: the node's last
+// report and when it came, in milliseconds since the epoch.
+export const ProgressRow = Schema.Struct({
+  step: Schema.Int,
+  of: Schema.Int,
+  secondsPerStep: Schema.NullOr(Schema.Finite),
+  updatedAt: Schema.Finite
+})
+type ProgressRow = typeof ProgressRow.Type
+
+export const progressOf = (row: ProgressRow | null) =>
+  row === null
+    ? null
+    : {
+        step: row.step,
+        of: row.of,
+        etaSeconds: row.secondsPerStep === null ? null : Math.round((row.of - row.step) * row.secondsPerStep),
+        updatedAt: DateTime.makeUnsafe(row.updatedAt)
+      }
 
 const JobRow = Schema.Struct({
   id: JobId,
@@ -67,7 +91,8 @@ const JobRow = Schema.Struct({
   fee: Schema.NullOr(Schema.Int),
   error_code: Schema.NullOr(JobErrorCode),
   error_message: Schema.NullOr(Schema.String),
-  verification: VerificationStatus
+  verification: VerificationStatus,
+  progress: Schema.NullOr(ProgressRow)
 })
 
 const decodeJobRow = Schema.decodeUnknownEffect(JobRow)
@@ -107,7 +132,8 @@ const toJob = (row: typeof JobRow.Type): Job => ({
   error:
     row.status === "failed" && row.error_code !== null
       ? { code: row.error_code, message: row.error_message ?? "" }
-      : null
+      : null,
+  progress: progressOf(row.progress)
 })
 
 const NodeRow = Schema.Struct({
@@ -181,7 +207,10 @@ interface FailedRow {
 export class JobQueue extends Context.Service<
   JobQueue,
   {
-    submit(accountId: AccountId, request: SubmitJob): Effect.Effect<Job, InsufficientCredits | UnsupportedImageSize>
+    submit(
+      accountId: AccountId,
+      request: SubmitJob
+    ): Effect.Effect<Job, InsufficientCredits | UnsupportedImageSize | JobRefused>
     get(accountId: AccountId, id: JobId): Effect.Effect<Job, JobNotFound>
     // Fail a job that has not finished as `cancelled`.
     cancel(accountId: AccountId, id: JobId): Effect.Effect<Job, JobNotFound>
@@ -193,13 +222,15 @@ export class JobQueue extends Context.Service<
     seen(nodeId: NodeId, capabilities: Capabilities): Effect.Effect<void>
     // Lease the oldest queued job the node can run, if there is one.
     lease(nodeId: NodeId, capabilities: Capabilities): Effect.Effect<Option.Option<Assignment>>
-    heartbeat(id: JobId, leaseToken: LeaseToken): Effect.Effect<DateTime.Utc, LeaseLost>
+    // Keep the lease, and for a train job record how far it has got.
+    heartbeat(id: JobId, leaseToken: LeaseToken, progress?: ProgressReport): Effect.Effect<DateTime.Utc, LeaseLost>
     complete(
       id: JobId,
       leaseToken: LeaseToken,
       output: JobOutput,
       signature: SignatureText,
-      image: Uint8Array | undefined
+      image: Uint8Array | undefined,
+      renders?: ReadonlyArray<Uint8Array>
     ): Effect.Effect<ResultResponse, LeaseLost | InvalidSignature | InvalidOutput>
     // The node holding the lease gave up on the job.
     fail(id: JobId, leaseToken: LeaseToken, reason: string): Effect.Effect<void, LeaseLost>
@@ -207,7 +238,12 @@ export class JobQueue extends Context.Service<
     readonly network: Effect.Effect<NetworkStatus>
     // Requeue or fail jobs whose lease ran out, and fail queued jobs that
     // expired.
-    readonly sweep: Effect.Effect<{ readonly requeued: number; readonly failed: number; readonly expired: number }>
+    readonly sweep: Effect.Effect<{
+      readonly requeued: number
+      readonly failed: number
+      readonly expired: number
+      readonly timedOut: number
+    }>
     // Delete the bytes of images kept longer than their retention.
     readonly purgeImages: Effect.Effect<number>
   }
@@ -223,6 +259,7 @@ export class JobQueue extends Context.Service<
       const ledger = yield* Ledger
       const store = yield* ImageStore
       const verification = yield* Verification
+      const training = yield* Training
 
       // A job as its account sees it, with its place in the queue.
       const selectJob = (accountId: AccountId, id: JobId) =>
@@ -277,7 +314,21 @@ export class JobQueue extends Context.Service<
           if (input.task === "search" && input.limit === undefined) {
             input = { ...input, limit: SearchDefaultLimit }
           }
-          const price = settings.prices[input.task]
+          // A LoRA must be the account's own, and a train job's moodboard
+          // too. The steps, trigger word and seed of a train job are fixed
+          // here, so its price is known.
+          if (input.task === "image" && input.lora !== undefined) {
+            input = yield* training.prepareLoraImage(accountId, input)
+          }
+          if (input.task === "train") {
+            input = yield* training.prepareTrain(accountId, input)
+          }
+          const price =
+            input.task === "train"
+              ? settings.prices.train * (input.steps ?? 0)
+              : input.task === "image" && input.lora !== undefined
+                ? settings.loraImagePrice
+                : settings.prices[input.task]
           const id = (yield* random.uuidV4()) as JobId
           const now = yield* DateTime.now
           const expiresAt =
@@ -316,6 +367,9 @@ export class JobQueue extends Context.Service<
                   ${request.clientRef ?? null}
                 )
               `
+              if (input.task === "train") {
+                yield* training.claimMoodboard(input.moodboard, id)
+              }
               yield* ledger.append({ accountId, kind: "hold", amount: -price, jobId: id })
               return Option.getOrThrow(yield* selectJob(accountId, id))
             })
@@ -416,8 +470,8 @@ export class JobQueue extends Context.Service<
         yield* verification.prepareCanary(nodeId, capabilities)
         const onlyCanaries = standing.value !== "active"
 
+        const trainSettings = yield* TrainSettings
         const now = yield* DateTime.now
-        const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
         const leaseToken = Base64Url.encode(yield* random.randomBytes(32)) as LeaseToken
         // An image job that names a model only goes to a node that lists it
         // for images, and a search job that names an engine only to a node
@@ -429,18 +483,30 @@ export class JobQueue extends Context.Service<
           return names.length === 0 ? sql`${wanted} IS NULL` : sql`(${wanted} IS NULL OR ${wanted} IN ${sql.in(names)})`
         }
         const modelFits = sql`${fits("model", named("image"))} AND ${fits("engine", named("search"))}`
+        // An image job that names a LoRA only goes to a node whose image model
+        // can load one, and a train job only to a node with the memory free
+        // to train.
+        const loraFits = (capabilities.models ?? []).some((model) => model.task === "image" && model.lora === true)
+        const trainFits = (capabilities.freeMemoryGb ?? 0) >= trainSettings.minFreeMemoryGb
+        const taskFits = sql`(input->'lora' IS NULL OR ${loraFits}) AND (task <> 'train' OR ${trainFits})`
+        const leaseFor = (task: string) => (task === "train" ? trainSettings.leaseDuration : settings.leaseDuration)
 
         // SKIP LOCKED lets several polls run at once without two of them
         // taking the same job. A canary made for the node goes first, and a
-        // node never gets a re-run of a job it ran itself.
-        const rows = yield* sql<{ id: JobId; input: unknown }>`
+        // node never gets a re-run of a job it ran itself. A train job that
+        // goes back to the node that had it last uses no attempt, since that
+        // node carries on from its own checkpoints.
+        const rows = yield* sql<{ id: JobId; input: unknown; task: string }>`
           UPDATE jobs
           SET status = 'leased',
-              attempts = attempts + 1,
+              attempts = attempts + CASE WHEN task = 'train' AND previous_node = ${nodeId} THEN 0 ELSE 1 END,
               leased_by = ${nodeId},
               lease_token = ${leaseToken},
               leased_at = ${DateTime.toDate(now)},
-              lease_expires_at = ${DateTime.toDate(leaseExpiresAt)}
+              first_leased_at = COALESCE(first_leased_at, ${DateTime.toDate(now)}),
+              lease_expires_at = CASE WHEN task = 'train'
+                THEN ${DateTime.toDate(DateTime.addDuration(now, leaseFor("train")))}::timestamptz
+                ELSE ${DateTime.toDate(DateTime.addDuration(now, leaseFor("other")))}::timestamptz END
           WHERE id = (
             SELECT id FROM jobs
             WHERE status = 'queued'
@@ -449,40 +515,64 @@ export class JobQueue extends Context.Service<
               AND (allowed_nodes IS NULL OR allowed_nodes @> ${JSON.stringify([nodeId])}::jsonb)
               AND (excluded_nodes IS NULL OR NOT excluded_nodes @> ${JSON.stringify([nodeId])}::jsonb)
               AND ${modelFits}
+              AND ${taskFits}
               AND ${onlyCanaries ? sql`purpose = 'canary'` : sql`TRUE`}
             ORDER BY purpose = 'canary' DESC, created_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
           )
-          RETURNING id, input
+          RETURNING id, input, task
         `
         const row = rows[0]
         if (row === undefined) {
           return Option.none<Assignment>()
         }
         const input = yield* Schema.decodeUnknownEffect(JobInput)(row.input)
+        const files = yield* training.filesFor(row.id, input)
+        const lease = leaseFor(row.task)
         return Option.some<Assignment>({
           jobId: row.id,
           leaseToken,
           input,
-          leaseExpiresAt,
-          heartbeatIntervalMs: Math.floor(Duration.toMillis(settings.leaseDuration) / 3)
+          leaseExpiresAt: DateTime.addDuration(now, lease),
+          // Three heartbeats to a lease, and at least one every 20 seconds.
+          heartbeatIntervalMs: Math.min(Math.floor(Duration.toMillis(lease) / 3), 20_000),
+          ...(files.length === 0 ? {} : { files })
         })
       }, Effect.orDie)
 
-      const heartbeat = Effect.fn("JobQueue.heartbeat")(function* (id: JobId, leaseToken: LeaseToken) {
+      const heartbeat = Effect.fn("JobQueue.heartbeat")(function* (
+        id: JobId,
+        leaseToken: LeaseToken,
+        progress?: ProgressReport
+      ) {
         const settings = yield* QueueSettings
+        const trainSettings = yield* TrainSettings
         const now = yield* DateTime.now
-        const leaseExpiresAt = DateTime.addDuration(now, settings.leaseDuration)
-        const rows = yield* sql<{ leased_by: NodeId }>`
-          UPDATE jobs SET lease_expires_at = ${DateTime.toDate(leaseExpiresAt)}
+        const trainExpiry = DateTime.addDuration(now, trainSettings.leaseDuration)
+        const otherExpiry = DateTime.addDuration(now, settings.leaseDuration)
+        const report: ProgressRow | undefined =
+          progress === undefined
+            ? undefined
+            : {
+                step: Math.min(progress.step, progress.of),
+                of: progress.of,
+                secondsPerStep: progress.secondsPerStep ?? null,
+                updatedAt: DateTime.toEpochMillis(now)
+              }
+        const rows = yield* sql<{ leased_by: NodeId; task: string }>`
+          UPDATE jobs
+          SET lease_expires_at = CASE WHEN task = 'train'
+                THEN ${DateTime.toDate(trainExpiry)}::timestamptz ELSE ${DateTime.toDate(otherExpiry)}::timestamptz END,
+              progress = ${report === undefined ? sql`progress` : sql`${JSON.stringify(report)}::jsonb`}
           WHERE id = ${id} AND status = 'leased' AND lease_token = ${leaseToken}
-          RETURNING leased_by
+          RETURNING leased_by, task
         `.pipe(Effect.orDie)
         const row = rows[0]
         if (row === undefined) {
           return yield* new LeaseLost({ jobId: id })
         }
+        const leaseExpiresAt = row.task === "train" ? trainExpiry : otherExpiry
         // A node that is busy with a job does not poll, so its heartbeats are
         // what keep it listed as online.
         yield* sql`UPDATE nodes SET last_seen_at = ${DateTime.toDate(now)} WHERE id = ${row.leased_by}`.pipe(
@@ -566,6 +656,20 @@ export class JobQueue extends Context.Service<
         if (input.steps !== undefined && output.steps !== input.steps) {
           return `The image was made in ${output.steps} steps, but the job asked for ${input.steps}`
         }
+        if (input.lora !== undefined) {
+          if (output.lora === undefined) {
+            return "The image was rendered without the LoRA the job named"
+          }
+          const loras = yield* sql<{ sha256: string }>`SELECT sha256 FROM loras WHERE id = ${input.lora.id}`.pipe(
+            Effect.orDie
+          )
+          if (loras[0]?.sha256 !== output.lora.sha256) {
+            return "The image was rendered with another LoRA than the one the job named"
+          }
+          if (input.lora.scale !== undefined && output.lora.scale !== input.lora.scale) {
+            return `The LoRA was applied at ${output.lora.scale}, but the job asked for ${input.lora.scale}`
+          }
+        }
         if (ImageHeader.looksBlank(header, bytes.length)) {
           return "The image is blank"
         }
@@ -578,7 +682,8 @@ export class JobQueue extends Context.Service<
           leaseToken: LeaseToken,
           output: JobOutput,
           signature: SignatureText,
-          imageBytes: Uint8Array | undefined
+          imageBytes: Uint8Array | undefined,
+          renders: ReadonlyArray<Uint8Array> = []
         ) {
           const settings = yield* LedgerSettings
           const leased = yield* sql<{ leased_by: NodeId; price: number; input: unknown }>`
@@ -599,9 +704,11 @@ export class JobQueue extends Context.Service<
           }
 
           // A result that does not answer the job fails it, and the payer
-          // gets the credits back.
+          // gets the credits back. A train job's LoRA file is read back from
+          // where the node uploaded it and checked.
           let checked: CheckedImage | undefined
-          const problem =
+          let lora: { readonly output: TrainOutput; readonly checked: CheckedLora } | undefined
+          let problem =
             output.task !== input.task
               ? `The job is ${input.task}, but the result is ${output.task}`
               : output.task === "image"
@@ -609,6 +716,14 @@ export class JobQueue extends Context.Service<
                 : output.task === "search"
                   ? checkSearch(input, output)
                   : undefined
+          if (problem === undefined && output.task === "train" && input.task === "train") {
+            const result = yield* training.checkResult(id, input, output, renders)
+            if (typeof result === "string") {
+              problem = result
+            } else {
+              lora = { output, checked: result }
+            }
+          }
           if (problem !== undefined) {
             const failed = yield* failLeased(id, leaseToken, "invalid_output", problem)
             if (!failed) {
@@ -668,6 +783,9 @@ export class JobQueue extends Context.Service<
                   VALUES (${id}, ${image.sha256}, ${image.mime}, ${image.width}, ${image.height}, ${image.bytes}, ${now})
                 `
               }
+              if (lora !== undefined && input.task === "train") {
+                yield* training.saveLora(id, input, lora.output, lora.checked)
+              }
               const nodeAccount = yield* accounts.ofNode(holder.leased_by)
               yield* ledger.append({ accountId: nodeAccount, kind: "earn", amount: earned, jobId: id })
               yield* ledger.append({ accountId: TREASURY_ACCOUNT_ID, kind: "fee", amount: fee, jobId: id })
@@ -726,6 +844,7 @@ export class JobQueue extends Context.Service<
 
       const sweep = Effect.gen(function* () {
         const settings = yield* QueueSettings
+        const trainSettings = yield* TrainSettings
         const now = DateTime.toDate(yield* DateTime.now)
         return yield* sql.withTransaction(
           Effect.gen(function* () {
@@ -736,6 +855,7 @@ export class JobQueue extends Context.Service<
                   error_message = CASE WHEN attempts >= ${settings.maxAttempts}
                     THEN 'Every node that took the job stopped answering' END,
                   completed_at = CASE WHEN attempts >= ${settings.maxAttempts} THEN ${now}::timestamptz END,
+                  previous_node = leased_by,
                   leased_by = NULL,
                   lease_token = NULL,
                   leased_at = NULL,
@@ -759,7 +879,29 @@ export class JobQueue extends Context.Service<
               RETURNING id, account_id, price
             `
             yield* refund(expired)
-            return { requeued: leases.length - failed.length, failed: failed.length, expired: expired.length }
+
+            // A train job that has run far longer than its steps should take,
+            // counted from when a node first took it, is stuck.
+            const timedOut = yield* sql<FailedRow>`
+              UPDATE jobs
+              SET status = 'failed',
+                  error_code = 'timed_out',
+                  error_message = 'Training took far longer than its steps should',
+                  completed_at = ${now},
+                  lease_token = NULL,
+                  lease_expires_at = NULL
+              WHERE task = 'train' AND status IN ('queued', 'leased') AND first_leased_at IS NOT NULL
+                AND first_leased_at + (input->>'steps')::float8
+                  * ${trainSettings.secondsPerStep * trainSettings.timeFactor} * interval '1 second' < ${now}
+              RETURNING id, account_id, price
+            `
+            yield* refund(timedOut)
+            return {
+              requeued: leases.length - failed.length,
+              failed: failed.length,
+              expired: expired.length,
+              timedOut: timedOut.length
+            }
           })
         )
       }).pipe(Effect.orDie, Effect.withSpan("JobQueue.sweep"))

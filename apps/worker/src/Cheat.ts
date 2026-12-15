@@ -12,7 +12,7 @@ import {
 import { Effect, Layer } from "effect"
 import { Digest, SecureRandom } from "effect/crypto"
 import { Base64Url } from "effect/encoding"
-import { Tasks, type TaskResult } from "./Tasks.ts"
+import { ModelFailed, Tasks, type TaskResult } from "./Tasks.ts"
 
 // A deliberately bad worker, for showing verification at work. It offers
 // everything and does nothing: every result is wrong, though each one looks
@@ -77,7 +77,7 @@ export const CheatTasks = Layer.effect(
       return { output }
     })
 
-    const run = (input: JobInput): Effect.Effect<TaskResult> => {
+    const run = (input: JobInput): Effect.Effect<TaskResult, ModelFailed> => {
       switch (input.task) {
         case "echo":
           return Effect.succeed({ output: { task: "echo", text: [...input.text].reverse().join("") } })
@@ -85,6 +85,8 @@ export const CheatTasks = Layer.effect(
           return noise(input).pipe(Effect.orDie)
         case "search":
           return madeUp(input).pipe(Effect.orDie)
+        case "train":
+          return Effect.fail(new ModelFailed({ message: "This worker does not train" }))
       }
     }
 

@@ -1,0 +1,4 @@
+#!/usr/bin/env bun
+// The stand-in itself is python.ts. This file only gives it the name the worker
+// looks for on the PATH.
+import "./python.ts"

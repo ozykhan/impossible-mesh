@@ -344,10 +344,12 @@ export class Verification extends Context.Service<
           })
         })
 
+        // Training takes an hour, so nodes are never checked with it.
         const candidates: Record<TaskKind, ReadonlyArray<Effect.Effect<Option.Option<CanaryChoice>>>> = {
           image: [existingImage("building"), existingImage("confirmed"), newImage],
           search: [newSearch],
-          echo: [newEcho]
+          echo: [newEcho],
+          train: []
         }
         let order: ReadonlyArray<Effect.Effect<Option.Option<CanaryChoice>>>
         if (standing === "active") {
@@ -667,6 +669,10 @@ export class Verification extends Context.Service<
       const maybeRerun = Effect.fnUntraced(function* (job: MemberRow) {
         const settings = yield* VerificationSettings
         if (settings.rerunPercent <= 0 || job.completed_by === null) return
+        // A LoRA is checked by its file and its score, not by training it
+        // again, and an image rendered with one is private to its owner's
+        // LoRA, which no other node may be handed just to check.
+        if (job.input.task === "train" || (job.input.task === "image" && job.input.lora !== undefined)) return
         if (settings.rerunPercent < 100 && (yield* randomBelow(100)) >= settings.rerunPercent) return
         if (yield* spawnRerun(job, [job.completed_by])) {
           yield* sql`UPDATE jobs SET verification = 'pending' WHERE id = ${job.id}`

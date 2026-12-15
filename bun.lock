@@ -10,6 +10,15 @@
         "typescript": "7.0.2",
       },
     },
+    "apps/client": {
+      "name": "@impossible-mesh/client",
+      "version": "0.0.0",
+      "dependencies": {
+        "@effect/platform-bun": "4.2.0",
+        "@impossible-mesh/protocol": "workspace:*",
+        "effect": "4.2.0",
+      },
+    },
     "apps/coordinator": {
       "name": "@impossible-mesh/coordinator",
       "version": "0.0.0",
@@ -64,6 +73,8 @@
     "@effect/tsgo-win32-x64": ["@effect/tsgo-win32-x64@0.74.4", "", { "os": "win32", "cpu": "x64" }, "sha512-tvHVEwAV73h2w3DcRx6J3Lov40NZ5Vv1azeebU8jIVCa0mf/yO2w7PdSDr5Wv6biWsmZfkXiu7z5QKEY1mY6uA=="],
 
     "@electric-sql/pglite": ["@electric-sql/pglite@0.5.17", "", {}, "sha512-8SvKjiUjaU+0O0dbxjOfN+jXz14TEqDWbwDkYOW1aQ11y/ph2JvFVI27ABBo5nfw+ZfSqy4hKCNlbnbB1TDE+g=="],
+
+    "@impossible-mesh/client": ["@impossible-mesh/client@workspace:apps/client"],
 
     "@impossible-mesh/coordinator": ["@impossible-mesh/coordinator@workspace:apps/coordinator"],
 
